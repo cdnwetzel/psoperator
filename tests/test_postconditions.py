@@ -159,8 +159,11 @@ def test_done_and_service_loop_require_verified_postconditions(tmp_path):
     unch = _submit(
         service, _envelope(1, at=1001.1), Action(ActionKind.DONE, 1), [_pc("frame_unchanged")]
     )
-    assert unch["decision"]["postcondition_result"] == "failed:unmet:frame_unchanged"
-    assert executor.calls == 0
+    assert unch["decision"]["postcondition_result"] == "passed"
+    fresh, fresh_executor, _, _ = _service(tmp_path / "fresh", {"saved": False})
+    no_baseline = _submit(fresh, _envelope(1), Action(ActionKind.DONE, 1), [_pc("frame_unchanged")])
+    assert no_baseline["decision"]["postcondition_result"] == "failed:unmet:frame_unchanged"
+    assert executor.calls == 0 and fresh_executor.calls == 0
 
     obs_frames = iter([_envelope(1, at=1001.2), _envelope(3, True, at=1003.0)])
     actions = iter(
@@ -190,3 +193,17 @@ def test_missing_post_observer_and_oversized_list_fail_closed(tmp_path):
     many = [_pc("frame_changed")] * (MAX_POSTCONDITIONS + 1)
     oversized = _submit(service2, _envelope(1), click, many)
     assert oversized["ok"] is False and executor2.calls == 0
+
+
+def test_done_rejects_a_forged_caller_supplied_baseline(tmp_path):
+    service, executor, _, _ = _service(tmp_path, {"saved": False})
+    payload = {
+        "action": Action(ActionKind.DONE, 2).to_dict(),
+        "attestation": _envelope(2).model_dump(mode="json"),
+        "context": {},
+        "postconditions": [{"kind": "frame_changed"}],
+        "before_frame_hash": _snapshot(2).frame_hash,
+    }
+    reply = service.handle(payload)
+    assert reply["ok"] is False and reply["reason"] == "unattested-baseline"
+    assert executor.calls == 0

@@ -1338,6 +1338,42 @@ def test_r302_executor_outcome_and_postcondition_values_are_text_free_under_boun
     assert verify(config.audit_log_path).ok
 
 
+def test_a_bound_key_never_executes_a_caller_supplied_window_handle(tmp_path):
+    gk, _, recorder = _gatekeeper(tmp_path)
+    decision = gk.request_bound_key(
+        _req(action=Action(ActionKind.KEY, 1, keys=("ENTER",), window_handle=OTHER)), _frame()
+    )
+    assert decision.kind is DecisionKind.EXECUTED
+    assert recorder.calls[0].window_handle is None
+
+
+def test_unbound_action_observes_after_frame_even_with_no_postconditions(tmp_path):
+    calls = []
+
+    def observe_after():
+        calls.append("after")
+        return _after_snapshot_with_sentinel()
+
+    gk, config, _ = _gatekeeper(tmp_path, post_observer=observe_after)
+    decision = gk.request_action(Action(ActionKind.WAIT, 1, seconds=0.01), _frame())
+    assert decision.kind is DecisionKind.EXECUTED
+    assert calls == ["after"]
+    assert _audit(config)[-1]["after_frame_hash"] == _frame(2).sha256
+
+
+def test_a_malformed_postcondition_is_refused_before_execution(tmp_path):
+    gk, config, recorder = _gatekeeper(
+        tmp_path, executor=_SentinelOutcomeExecutor(), post_observer=_after_snapshot_with_sentinel
+    )
+    decision = gk.request_action(
+        Action(ActionKind.WAIT, 1, seconds=0.01),
+        _frame(),
+        postconditions=({"kind": "text_present", "value": "x"},),
+    )
+    assert decision.kind is DecisionKind.DENIED and recorder.calls == []
+    assert _audit(config)[-1]["decision"] == "denied"
+
+
 def test_a_rejected_action_is_recorded_by_a_placeholder_and_not_read_again(tmp_path):
     reads = []
 

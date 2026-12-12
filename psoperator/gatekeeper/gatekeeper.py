@@ -206,6 +206,8 @@ _TEXT_FREE_POSTCONDITION_CODES = frozenset(
         "failed:observation-error",
         "failed:missing-snapshot",
         "failed:stale-after-frame",
+        "failed:observer-missing",
+        "failed:postcondition-error",
     }
 )
 
@@ -538,6 +540,15 @@ class Gatekeeper:
                 reason=f"at most {MAX_POSTCONDITIONS} postconditions allowed",
                 frame=frame,
             )
+        if not all(type(p) is Postcondition for p in postconditions):
+            return record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                approver="gatekeeper",
+                reason="postconditions must be Postcondition instances",
+                frame=frame,
+            )
         if postconditions and self._executor.name != "dry-run" and self._post_observer is None:
             return record(
                 DecisionKind.DENIED,
@@ -787,7 +798,11 @@ class Gatekeeper:
                 outcome=outcome,
                 audit_reason=incident,
             )
-        if not postconditions or kind is DecisionKind.DRY_RUN or self._post_observer is None:
+        # Bound keys carry no PerceptionSnapshot; their pre/post-send bracket
+        # above is their recipient check. Unbound actions still take a fresh
+        # after-frame whenever a post-action observer is configured, even with
+        # no explicit postconditions (ServiceLoop's intermediate liveness check).
+        if binding is not None or kind is DecisionKind.DRY_RUN:
             return record(
                 kind,
                 action,
@@ -796,8 +811,23 @@ class Gatekeeper:
                 "ok",
                 frame,
                 outcome=outcome,
-                postcondition_result="skipped:dry-run" if postconditions else "",
+                postcondition_result=(
+                    "skipped:dry-run" if postconditions and kind is DecisionKind.DRY_RUN else ""
+                ),
             )
+        if self._post_observer is None:
+            if postconditions:
+                return record(
+                    DecisionKind.POSTCONDITION_UNVERIFIED,
+                    action,
+                    risk,
+                    approver,
+                    "postconditions unverified: post-action observer unavailable after execution",
+                    frame,
+                    outcome=outcome,
+                    postcondition_result="failed:observer-missing",
+                )
+            return record(kind, action, risk, approver, "ok", frame, outcome=outcome)
         return self._verify_postconditions(
             action, risk, approver, frame, snapshot, postconditions, outcome
         )
@@ -829,16 +859,27 @@ class Gatekeeper:
         assert self._post_observer is not None
         try:
             after = self._post_observer()
+            after_frame_id = after.frame_id
+            after_hash = after.frame_hash
         except Exception as exc:
             return unverified(
                 "observation-error", f"post-action observation failed: {type(exc).__name__}: {exc}"
             )
-        if snapshot is None or after.frame_id <= frame.frame_id:
-            code = "missing-snapshot" if snapshot is None else "stale-after-frame"
-            return unverified(
-                code, f"cannot verify postconditions on frame {after.frame_id}", after.frame_hash
+        if (postconditions and snapshot is None) or after_frame_id <= frame.frame_id:
+            code = (
+                "missing-snapshot" if (postconditions and snapshot is None) else "stale-after-frame"
             )
-        unmet = evaluate_postconditions(postconditions, snapshot, after)
+            return unverified(
+                code, f"cannot verify postconditions on frame {after_frame_id}", after_hash
+            )
+        try:
+            unmet = evaluate_postconditions(postconditions, snapshot, after)
+        except Exception as exc:
+            return unverified(
+                "postcondition-error",
+                f"postcondition evaluation failed: {type(exc).__name__}",
+                after_hash,
+            )
         if unmet:
             detail = ", ".join(unmet)
             return self._record(
@@ -849,7 +890,7 @@ class Gatekeeper:
                 f"postconditions unmet: {detail}",
                 frame,
                 outcome=outcome,
-                after_frame_hash=after.frame_hash,
+                after_frame_hash=after_hash,
                 postcondition_result=f"failed:unmet:{detail}",
             )
         return self._record(
@@ -860,7 +901,7 @@ class Gatekeeper:
             "ok",
             frame,
             outcome=outcome,
-            after_frame_hash=after.frame_hash,
+            after_frame_hash=after_hash,
             postcondition_result="passed" if postconditions else "",
         )
 

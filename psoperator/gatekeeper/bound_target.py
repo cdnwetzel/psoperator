@@ -506,15 +506,28 @@ class BoundKeyRequest:
 _TARGET_TYPES = (Win32Field, FocusedEdit, OcrBox, type(None))
 
 _CLICK_FIELDS = frozenset({"target_element_id", "x", "y", "button"})
+# R-301: only device-input kinds may name a window handle; normalized() drops
+# even that for bound keys, whose window is fixed at gatekeeper construction.
+_WINDOW_FIELD_KINDS = frozenset(
+    {
+        ActionKind.CLICK,
+        ActionKind.RIGHT_CLICK,
+        ActionKind.DOUBLE_CLICK,
+        ActionKind.TYPE,
+        ActionKind.KEY,
+        ActionKind.SCROLL,
+        ActionKind.DRAG,
+    }
+)
 # The optional fields each kind may carry; every other one must hold its default.
 _KIND_FIELDS = {
-    ActionKind.CLICK: _CLICK_FIELDS,
-    ActionKind.RIGHT_CLICK: _CLICK_FIELDS,
-    ActionKind.DOUBLE_CLICK: _CLICK_FIELDS,
-    ActionKind.TYPE: frozenset({"target_element_id", "text"}),
-    ActionKind.KEY: frozenset({"target_element_id", "keys"}),
-    ActionKind.SCROLL: frozenset({"target_element_id", "x", "y", "amount"}),
-    ActionKind.DRAG: frozenset({"target_element_id", "x", "y", "to_x", "to_y"}),
+    ActionKind.CLICK: _CLICK_FIELDS | {"window_handle"},
+    ActionKind.RIGHT_CLICK: _CLICK_FIELDS | {"window_handle"},
+    ActionKind.DOUBLE_CLICK: _CLICK_FIELDS | {"window_handle"},
+    ActionKind.TYPE: frozenset({"target_element_id", "text", "window_handle"}),
+    ActionKind.KEY: frozenset({"target_element_id", "keys", "window_handle"}),
+    ActionKind.SCROLL: frozenset({"target_element_id", "x", "y", "amount", "window_handle"}),
+    ActionKind.DRAG: frozenset({"target_element_id", "x", "y", "to_x", "to_y", "window_handle"}),
     ActionKind.WAIT: frozenset({"seconds"}),
     ActionKind.DONE: frozenset(),
     ActionKind.FAIL: frozenset({"reason"}),
@@ -522,6 +535,7 @@ _KIND_FIELDS = {
 # Exact built-in types only: a subclass can hold other text or behave differently.
 _FIELD_TYPES = {
     "target_element_id": (str,),
+    "window_handle": (int,),
     "x": (int,),
     "y": (int,),
     "to_x": (int,),
@@ -570,7 +584,8 @@ def normalized(request: object) -> BoundKeyRequest:
     request, so the values checked are the values executed. Raises
     ``ValueError`` for anything that is not plainly a key request."""
     action, path, step, target = request.action, request.path, request.step, request.target
-    action = trusted_action(action)
+    # The bound window is the gatekeeper's configuration, never the caller's.
+    action = replace(trusted_action(action), window_handle=None)
     if type(path) is not str or not _is_int(step) or type(target) not in _TARGET_TYPES:
         raise ValueError("the path, step or target is malformed")
     return BoundKeyRequest(action=action, path=path, step=step, target=target)
