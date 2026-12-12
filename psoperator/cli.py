@@ -417,6 +417,12 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             ):
                 print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
                 return EXIT_FAILED
+            raw_conds = payload.get("postconditions")
+            if raw_conds is not None and (
+                not isinstance(raw_conds, list) or len(raw_conds) > MAX_POSTCONDITIONS
+            ):
+                raise ValueError("invalid postconditions")
+            postconditions = [Postcondition.model_validate(c) for c in (raw_conds or [])]
             attestation = observer.observe()
             snap = attestation.snapshot
             if expected_frame != snap.frame_id or expected_hash != snap.frame_hash:
@@ -457,6 +463,13 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             )
             return EXIT_FAILED
         kind = str(reply["decision"].get("kind") or "")
+        if (
+            postconditions
+            and kind in ("executed", "dry-run")
+            and reply["decision"].get("postcondition_result") != "passed"
+        ):
+            # Input already ran against a gatekeeper that did not verify our checks.
+            kind = "postcondition-unverified"
         approved = kind in ("executed", "dry-run")
         decision = (
             "approved"

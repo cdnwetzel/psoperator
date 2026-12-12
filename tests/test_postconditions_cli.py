@@ -8,7 +8,11 @@ import time
 from PIL import Image
 
 from psoperator import cli
-from psoperator.common.attestation import AttestationKey, SnapshotSigner
+from psoperator.common.attestation import (
+    AttestationKey,
+    SnapshotSigner,
+    provision_attestation_key,
+)
 from psoperator.common.schema import PerceptionSnapshot, UIElementRef
 from psoperator.config import load_config
 from psoperator.gatekeeper.audit import verify
@@ -99,17 +103,25 @@ def test_journey_step_forwards_postconditions(monkeypatch, capsys):
     assert out["decision"] == "approved"
     assert (out["before_frame_hash"], out["after_frame_hash"]) == ("a" * 64, "b" * 64)
 
+    # A skewed gatekeeper returning executed without verifying postconditions
+    # must surface as outcome_unknown (exit 3), never approved.
+    monkeypatch.setattr(
+        "psoperator.runtime.service_loop._send_and_recv",
+        lambda h, p, wire, t: {"ok": True, "decision": {"kind": "executed", "reason": "ok"}},
+    )
+    assert cli.main(["journey-step", "--request", json.dumps(req)]) == 3
+    assert json.loads(capsys.readouterr().out)["decision"] == "outcome_unknown"
 
-def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(tmp_path, monkeypatch):
-    key = AttestationKey("observer-v1", b"s" * 32)
-    monkeypatch.setattr(cli, "load_attestation_key", lambda path: key)
-    monkeypatch.setattr(cli, "load_or_create_secret", lambda path: b"s" * 32)
+
+def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(private, monkeypatch):
+    key = provision_attestation_key(private.home / "observer.key", "observer-v1")
     config = load_config(
-        audit_log_path=tmp_path / "audit.jsonl",
-        risk_policy_path=tmp_path / "policy.json",
-        kill_switch_path=tmp_path / "STOP",
-        observer_attestation_key_path=tmp_path / "observer.key",
-        gate_state_path=tmp_path / "gate.state",
+        audit_log_path=private.home / "audit.jsonl",
+        risk_policy_path=private.home / "policy.json",
+        kill_switch_path=private.home / "STOP",
+        ipc_secret_path=private.home / "ipc.secret",
+        observer_attestation_key_path=private.home / "observer.key",
+        gate_state_path=private.home / "gate.state",
         observer_epoch=EPOCH,
     )
     now = time.time()
