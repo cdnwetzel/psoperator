@@ -39,6 +39,9 @@ class GatekeeperService:
         self._gatekeeper = gatekeeper
         self._freshness = freshness
         self._gate = attestation_gate
+        # The delta baseline for frame_changed / frame_unchanged is the last
+        # R-203-admitted snapshot this service saw, never a client claim.
+        self._last_attested_hash: str | None = None
 
     def handle(self, request: dict) -> dict:
         try:
@@ -74,6 +77,14 @@ class GatekeeperService:
 
         # Only now is the enclosed snapshot cryptographically trusted.
         snapshot = attestation.snapshot
+        if before_hash is not None and before_hash != self._last_attested_hash:
+            return {
+                "ok": False,
+                "error": "before_frame_hash does not match the last attested frame",
+                "reason": "unattested-baseline",
+            }
+        baseline_hash = self._last_attested_hash
+        self._last_attested_hash = snapshot.frame_hash
         self._freshness.observe(snapshot.frame_id)
         frame = FrameEvidence(snapshot.frame_id, snapshot.frame_hash)
         # R-306: an untrusted client gets only element-bound input of the
@@ -85,7 +96,7 @@ class GatekeeperService:
             snapshot,
             require_bound_input=True,
             postconditions=postconditions,
-            before_frame_hash=before_hash,
+            before_frame_hash=baseline_hash,
         )
         return {
             "ok": True,
