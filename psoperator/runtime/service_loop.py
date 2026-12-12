@@ -67,14 +67,8 @@ class ServiceLoopResult:
     outcome_unknown: bool = False
 
 
-def _send_and_recv(
-    host: str, port: int, payload: dict[str, Any], timeout_s: float
-) -> dict[str, Any]:
-    """Connect first (a failure here cannot have executed anything), then send.
-
-    Splitting connect from send/recv is what lets :class:`ServiceLoop` tell a
-    refused connection apart from a lost reply after the action went out.
-    """
+def _send_and_recv(host: str, port: int, payload: dict[str, Any], timeout_s: float) -> dict[str, Any]:
+    """Connect first, then send/recv — separating connect failures from lost replies."""
     with socket.create_connection((host, port), timeout=timeout_s) as sock:
         sock.settimeout(timeout_s)
         send_json(sock, payload)
@@ -166,11 +160,6 @@ class ServiceLoop:
 
 
 __all__ = [
-    "EXIT_DONE",
-    "EXIT_FAILED",
-    "EXIT_OUTCOME_UNKNOWN",
-    "EXIT_UNAVAILABLE",
-    "ServiceLoop",
-    "ServiceLoopResult",
-    "StepSummary",
+    "EXIT_DONE", "EXIT_FAILED", "EXIT_OUTCOME_UNKNOWN", "EXIT_UNAVAILABLE",
+    "ServiceLoop", "ServiceLoopResult", "StepSummary",
 ]
