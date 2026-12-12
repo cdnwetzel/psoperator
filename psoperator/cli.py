@@ -354,12 +354,12 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             action_spec = dict(payload["action"])
             expected_frame = payload.get("expected_frame_id") or action_spec.get("frame_id")
             expected_hash = payload.get("expected_frame_hash")
+            if expected_frame is None or expected_hash is None:
+                print(json.dumps({"decision": "refused", "reason_code": "missing_frame_evidence"}))
+                return EXIT_FAILED
             attestation = observer.observe()
             snap = attestation.snapshot
-            if expected_frame is not None and int(expected_frame) != snap.frame_id:
-                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
-                return EXIT_FAILED
-            if expected_hash is not None and expected_hash != snap.frame_hash:
+            if int(expected_frame) != snap.frame_id or expected_hash != snap.frame_hash:
                 print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
                 return EXIT_FAILED
             if "kind" in action_spec and "action" not in action_spec:

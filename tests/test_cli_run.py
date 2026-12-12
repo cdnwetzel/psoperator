@@ -7,9 +7,63 @@ import json
 import pytest
 
 from psoperator.cli import main
+from psoperator.common.schema import (
+    AttestedSnapshot,
+    PerceptionSnapshot,
+    SnapshotAttestationBody,
+    UIElementRef,
+)
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.services.observer_client import ObserverUnavailable
-from tests.test_service_loop import _attestation, _FakeObserver, _ScriptedPlanner
+
+
+def _attestation(frame_id: int) -> AttestedSnapshot:
+    snap = PerceptionSnapshot(
+        frame_id=frame_id,
+        captured_at=1000.0 + frame_id,
+        frame_hash=f"{frame_id:064x}",
+        screen_size=(800, 600),
+        elements=[
+            UIElementRef(
+                element_id="btn-save",
+                frame_id=frame_id,
+                label="Save",
+                bbox=(10, 10, 60, 24),
+                control_type="button",
+                source="a11y",
+            )
+        ],
+    )
+    return AttestedSnapshot(
+        body=SnapshotAttestationBody(
+            signature_version=1,
+            key_id="test-key",
+            observer_epoch=f"{1:064x}",
+            issued_at=1000.0 + frame_id,
+            expires_at=1005.0 + frame_id,
+            nonce=f"{frame_id:064x}",
+            snapshot=snap,
+        ),
+        signature=f"{frame_id:064x}",
+    )
+
+
+class _FakeObserver:
+    def __init__(self, app: dict):
+        self.app = app
+        self.calls = 0
+
+    def observe(self) -> AttestedSnapshot:
+        self.calls += 1
+        return _attestation(self.calls)
+
+
+class _ScriptedPlanner:
+    def __init__(self, actions: list[Action]):
+        self.actions = list(actions)
+
+    def plan(self, snapshot, goal, history=()):
+        return self.actions.pop(0)
 
 
 @pytest.fixture
@@ -105,6 +159,8 @@ def test_journey_step_observe_and_act(workdir, monkeypatch, capsys):
     req = json.dumps(
         {
             "op": "act",
+            "expected_frame_id": 1,
+            "expected_frame_hash": f"{1:064x}",
             "action": {"kind": "click", "target_element_id": "btn-save"},
             "risk": "T1",
         }
@@ -158,6 +214,8 @@ def test_journey_step_lost_reply_maps_to_outcome_unknown(workdir, monkeypatch, c
     req = json.dumps(
         {
             "op": "act",
+            "expected_frame_id": 1,
+            "expected_frame_hash": f"{1:064x}",
             "action": {"kind": "click", "target_element_id": "btn-save"},
         }
     )
