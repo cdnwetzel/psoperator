@@ -132,29 +132,25 @@ class TestSimulatedMultiStep:
     def test_over_real_loopback_ipc_server(self):
         """Exercise the real length-prefixed JSON IPC codec on loopback."""
         app = {"saved": False}
-        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server_sock.bind(("127.0.0.1", 0))
-        server_sock.listen(4)
-        port = server_sock.getsockname()[1]
-        server_sock.close()
         stop = threading.Event()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        srv.settimeout(5)
+        port = srv.getsockname()[1]
 
         def _serve_two():
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
-                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                srv.bind(("127.0.0.1", port))
-                srv.listen(4)
-                srv.settimeout(5)
-                try:
-                    for _ in range(2):
-                        conn, _ = srv.accept()
-                        with conn:
-                            payload = recv_json(conn)
-                            reply = _FakeExecutorGatekeeper(app)(None, None, payload, 1.0)
-                            send_json(conn, reply)
-                except OSError:
-                    return
-            stop.set()
+            try:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        payload = recv_json(conn)
+                        reply = _FakeExecutorGatekeeper(app)(None, None, payload, 1.0)
+                        send_json(conn, reply)
+            finally:
+                srv.close()
+                stop.set()
 
         t = threading.Thread(target=_serve_two)
         t.start()
