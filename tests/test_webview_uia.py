@@ -128,6 +128,30 @@ def test_subtree_node_budget_fails_closed():
 
 
 @pytest.mark.parametrize(
+    "mode, expected", [("error", "child enumeration failed"), ("depth", "maximum depth 64")]
+)
+def test_subtree_fails_closed_on_child_error_and_depth_cap(mode, expected):
+    _, _, case_edit, _, _ = _fixture()
+
+    class _Broken(_FakeWrapper):
+        def children(self):
+            raise RuntimeError("COM tree walk failed")
+
+    node = _Broken("Window")
+    if mode == "depth":
+        for _ in range(65):
+            node = _FakeWrapper("Pane", children=[node])
+    adapter = WebView2Uia(
+        0x100,
+        root_factory=lambda h: node,
+        process_of_fn=lambda h: (4242, 77, "app.exe"),
+        pattern_getter=_fake_pattern,
+    )
+    with pytest.raises(WebView2UiaError, match=expected):
+        adapter.controls()
+
+
+@pytest.mark.parametrize(
     "setup, expected",
     [
         (lambda s: s["children"].clear(), "got 0"),

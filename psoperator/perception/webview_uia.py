@@ -1,19 +1,14 @@
 """Window-scoped UI Automation for WebView2 / Chromium windows (R-303).
 
-Tauri/WebView2 applications render their HTML form inside Chromium child
-windows (``Tauri Window`` -> ``WRY_WEBVIEW`` -> ``Chrome_RenderWidgetHostHWND``),
-so native Win32 ``EnumChildWindows`` finds zero ``Edit`` controls. Chromium's
-UIA provider exposes the DOM controls with their HTML ``id`` as
-``automation_id`` in milliseconds, unlike slow native UIA providers
-(``docs/windows-probe.md``).
+WebView2/Tauri renders HTML forms inside Chromium child HWNDs, so Win32
+``EnumChildWindows`` sees zero ``Edit`` controls. Chromium's UIA provider
+exposes the DOM controls by HTML ``id`` (``automation_id``) in milliseconds.
 
-Unlike :class:`~psoperator.perception.a11y.WinAutoA11y`, which walks the whole
-desktop, :class:`WebView2Uia` is pinned at construction to one
-``(main_hwnd, pid, process_started)`` instance and only ever reads or acts
-inside that window's subtree. Mutations require the bound window to own the
-foreground, re-resolve the control fresh by ``automation_id``, and use UIA
-patterns (``ValuePattern`` / ``InvokePattern``) rather than OS keystrokes;
-``fill`` reads the value back before reporting success.
+Unlike :class:`WinAutoA11y` (whole-desktop walk), :class:`WebView2Uia` is
+pinned to one ``(main_hwnd, pid, process_started)`` instance. Mutations require
+the foreground, re-resolve a unique enabled control, and call UIA
+``ValuePattern`` / ``InvokePattern`` directly (never logged by pywinauto);
+``fill`` verifies the read-back.
 """
 
 from __future__ import annotations
@@ -22,6 +17,7 @@ import ctypes
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 from typing import Any
 
 from psoperator.perception.win32_fields import process_of
@@ -68,22 +64,27 @@ def _pattern(wrapper: Any, name: str) -> Any:
 
 
 def _subtree(root: Any, max_nodes: int) -> list[Any]:
-    """Bounded depth-first walk: never materializes more than max_nodes + 1."""
+    """Bounded depth-first walk: never visits more than max_nodes + 1 nodes.
+
+    Truncation by depth or an unreadable child list refuses closed: silently
+    skipping a subtree could hide a duplicate automation_id from uniqueness.
+    """
     out: list[Any] = []
     stack: list[tuple[Any, int]] = [(root, 1)]
     while stack:
         node, depth = stack.pop()
+        if depth > 64:
+            raise WebView2UiaError("UIA subtree exceeds maximum depth 64")
         if node is not root:
             out.append(node)
             if len(out) > max_nodes:
                 raise WebView2UiaError(f"UIA subtree exceeds {max_nodes} nodes")
-        if depth < 64:
-            try:
-                children = list(node.children())
-            except Exception:
-                children = []
-            for child in reversed(children):
-                stack.append((child, depth + 1))
+        try:
+            children = list(islice(node.children(), max_nodes + 1))
+        except Exception as exc:
+            raise WebView2UiaError("UIA child enumeration failed") from exc
+        for child in reversed(children):
+            stack.append((child, depth + 1))
     return out
 
 
