@@ -186,6 +186,7 @@ def test_journey_step_frame_change_refuses_without_calling_gatekeeper(workdir, m
         {
             "op": "act",
             "expected_frame_id": 1,
+            "expected_frame_hash": f"{1:064x}",
             "action": {"kind": "click", "frame_id": 1, "target_element_id": "btn-save"},
         }
     )
