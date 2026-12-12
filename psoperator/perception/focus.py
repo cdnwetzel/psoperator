@@ -9,9 +9,11 @@ executor's integrity level. Any missing reading fails closed.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Protocol
 
+from psoperator.perception.win32_fields import Win32FieldError, process_of
 from psoperator.runtime.actions import Action, ActionKind
 
 _NON_INPUT_KINDS = frozenset({ActionKind.WAIT, ActionKind.DONE, ActionKind.FAIL})
@@ -132,4 +134,227 @@ class FocusGuard:
             self._expected_instance = obs.target_instance
 
 
-__all__ = ["FocusCheckError", "FocusGuard", "FocusObservation", "verify_focus"]
+class Win32FocusProbe:
+    """Read-only Win32 foreground, focus, desktop, and integrity reader."""
+
+    def observe(self, hwnd: int) -> FocusObservation:
+        import ctypes
+        from ctypes import wintypes
+
+        if os.name != "nt":
+            raise FocusCheckError("Win32 focus verification requires Windows")
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        c, w = ctypes, wintypes
+        _proto(user32, "IsWindow", w.BOOL, w.HWND)
+        _proto(user32, "IsWindowVisible", w.BOOL, w.HWND)
+        _proto(user32, "IsIconic", w.BOOL, w.HWND)
+        _proto(user32, "GetAncestor", w.HWND, w.HWND, w.UINT)
+        _proto(user32, "GetForegroundWindow", w.HWND)
+        _proto(user32, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.c_void_p)
+        _proto(user32, "GetGUIThreadInfo", w.BOOL, w.DWORD, c.c_void_p)
+        _proto(user32, "OpenInputDesktop", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        _proto(
+            user32,
+            "GetUserObjectInformationW",
+            w.BOOL,
+            w.HANDLE,
+            c.c_int,
+            c.c_void_p,
+            w.DWORD,
+            c.POINTER(w.DWORD),
+        )
+        _proto(user32, "CloseDesktop", w.BOOL, w.HANDLE)
+
+        class _GuiInfo(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND),
+                ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND),
+                ("hwndCaret", wintypes.HWND),
+                ("rcCaret", wintypes.RECT),
+            ]
+
+        alive = bool(hwnd) and bool(user32.IsWindow(hwnd))
+        instance = None
+        if alive:
+            try:
+                pid, started, _ = process_of(hwnd)
+                instance = (pid, started)
+            except Win32FieldError:
+                alive = False
+
+        def root(handle: int) -> int:
+            return int(user32.GetAncestor(handle, 2) or 0) if handle else 0  # GA_ROOT
+
+        def instance_of(handle: int) -> tuple[int, int] | None:
+            try:
+                pid, started, _ = process_of(handle)
+                return (pid, started)
+            except Win32FieldError:
+                return None
+
+        fg = int(user32.GetForegroundWindow() or 0)
+        focus = 0
+        tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if tid:
+            gui = _GuiInfo()
+            gui.cbSize = ctypes.sizeof(_GuiInfo)
+            if user32.GetGUIThreadInfo(tid, ctypes.byref(gui)):
+                focus = int(gui.hwndFocus or 0)
+
+        target_root = root(hwnd) if alive else 0
+        fg_root = root(fg)
+        fg_instance = instance_of(fg) if fg else None
+        pid = instance[0] if instance else None
+        pid_of_fg = fg_instance[0] if fg_instance else None
+        return FocusObservation(
+            interactive_desktop=_on_interactive_desktop(user32) and _session_connected(),
+            target_alive=alive,
+            target_visible=bool(user32.IsWindowVisible(hwnd)) if alive else False,
+            target_minimized=bool(user32.IsIconic(target_root)) if target_root else False,
+            target_root=target_root,
+            target_instance=instance,
+            target_integrity=_process_integrity(pid) if pid else None,
+            executor_integrity=_own_integrity(),
+            foreground_root=fg_root,
+            focus_root=root(focus),
+            foreground_instance=fg_instance,
+            foreground_integrity=_process_integrity(pid_of_fg) if fg else None,
+        )
+
+
+def _on_interactive_desktop(user32) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    desk = user32.OpenInputDesktop(0, False, 0x0001)  # DESKTOP_READOBJECTS
+    if not desk:
+        return False
+    try:
+        needed = wintypes.DWORD(0)
+        user32.GetUserObjectInformationW(desk, 2, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            return False
+        buf = ctypes.create_unicode_buffer((needed.value + 1) // 2)
+        if not user32.GetUserObjectInformationW(desk, 2, buf, needed.value, ctypes.byref(needed)):
+            return False
+        return buf.value.lower() == "default"
+    finally:
+        user32.CloseDesktop(desk)
+
+
+def _session_connected() -> bool:
+    """Fail closed when the RDP/console session is disconnected or unknown."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes as w
+
+    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    _proto(
+        wts,
+        "WTSQuerySessionInformationW",
+        w.BOOL,
+        w.HANDLE,
+        w.DWORD,
+        w.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(w.DWORD),
+    )
+    _proto(wts, "WTSFreeMemory", None, ctypes.c_void_p)
+    buf = ctypes.c_void_p()
+    size = w.DWORD(0)
+    # WTS_CURRENT_SESSION (0xFFFFFFFF), WTSConnectState (8), WTSActive (0)
+    if not wts.WTSQuerySessionInformationW(
+        None, 0xFFFFFFFF, 8, ctypes.byref(buf), ctypes.byref(size)
+    ):
+        return False
+    try:
+        state = (
+            int(ctypes.cast(buf, ctypes.POINTER(w.DWORD))[0])
+            if buf.value and size.value >= 4
+            else -1
+        )
+        return state == 0
+    finally:
+        if buf.value:
+            wts.WTSFreeMemory(buf)
+
+
+def _proto(dll, name: str, restype, *argtypes) -> None:
+    fn = getattr(dll, name)
+    fn.restype = restype
+    fn.argtypes = list(argtypes)
+
+
+def _process_integrity(pid: int | None) -> int | None:
+    if os.name != "nt" or not pid:
+        return None
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _proto(kernel32, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+    _proto(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
+    proc = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not proc:
+        return None
+    try:
+        return _token_integrity(proc)
+    finally:
+        kernel32.CloseHandle(proc)
+
+
+def _own_integrity() -> int | None:
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _proto(kernel32, "GetCurrentProcess", ctypes.c_void_p)
+    return _token_integrity(kernel32.GetCurrentProcess())
+
+
+def _token_integrity(process_handle: int) -> int | None:
+    import ctypes
+    from ctypes import wintypes as w
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _proto(advapi32, "OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE))
+    _proto(
+        advapi32,
+        "GetTokenInformation",
+        w.BOOL,
+        w.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        w.DWORD,
+        ctypes.POINTER(w.DWORD),
+    )
+    _proto(advapi32, "GetSidSubAuthorityCount", ctypes.POINTER(ctypes.c_ubyte), ctypes.c_void_p)
+    _proto(advapi32, "GetSidSubAuthority", ctypes.POINTER(w.DWORD), ctypes.c_void_p, w.DWORD)
+    _proto(kernel32, "CloseHandle", w.BOOL, w.HANDLE)
+    token = w.HANDLE()
+    if not advapi32.OpenProcessToken(process_handle, 0x0008, ctypes.byref(token)):
+        return None
+    try:
+        buf = ctypes.create_string_buffer(256)
+        ret = w.DWORD(0)
+        if not advapi32.GetTokenInformation(token, 25, buf, 256, ctypes.byref(ret)):
+            return None
+        sid = ctypes.cast(buf, ctypes.POINTER(ctypes.c_void_p))[0]
+        count_ptr = advapi32.GetSidSubAuthorityCount(sid) if sid else None
+        if not count_ptr or count_ptr[0] == 0:
+            return None
+        sub = advapi32.GetSidSubAuthority(sid, count_ptr[0] - 1)
+        return int(sub[0]) if sub else None
+    finally:
+        kernel32.CloseHandle(token)
+
+
+__all__ = ["FocusCheckError", "FocusGuard", "FocusObservation", "Win32FocusProbe", "verify_focus"]

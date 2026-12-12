@@ -170,3 +170,89 @@ def test_executor_service_checks_focus_before_real_input():
         "nonce": "n3",
     }
     assert dry.handle({"body": body, "signature": sign_payload(secret, body)})["ok"]
+
+
+def test_executor_cli_requires_focus_before_opening_backend(tmp_path, monkeypatch, capsys):
+    from psoperator import cli
+
+    monkeypatch.setenv("PSOPERATOR_IPC_SECRET_PATH", str(tmp_path / "ipc.secret"))
+
+    def _no_build(*a, **k):
+        raise AssertionError("build_executor must not run before CLI focus validation")
+
+    monkeypatch.setattr(cli, "build_executor", _no_build)
+    assert cli.main(["executor", "--backend", "pynput"]) == 2
+    assert cli.main(["executor", "--backend", "pynput", "--focus-hwnd", "0"]) == 2
+    assert cli.main(["executor", "--backend", "ch9329", "--focus-hwnd", "100"]) == 2
+    assert "requires --focus-hwnd" in capsys.readouterr().err
+
+
+def test_session_connected_checks_wts_state_and_arity(monkeypatch):
+    import ctypes
+
+    from psoperator.perception import focus
+
+    class _Fn:
+        def __init__(self, name, state=0):
+            self.name = name
+            self.state = state
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            if self.name == "WTSQuerySessionInformationW":
+                assert len(args) == len(self.argtypes) == 5
+                self._buf = ctypes.c_uint32(self.state)
+                state_ptr = ctypes.cast(args[3], ctypes.POINTER(ctypes.c_void_p))
+                state_ptr[0] = ctypes.addressof(self._buf)
+                ctypes.cast(args[4], ctypes.POINTER(ctypes.c_uint32))[0] = 4
+                return 1
+            return 1
+
+    class _Dll:
+        def __init__(self):
+            self.fns = {}
+
+        def __getattr__(self, name):
+            return self.fns.setdefault(name, _Fn(name))
+
+    dll = _Dll()
+    monkeypatch.setattr(focus.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: dll, raising=False)
+    assert focus._session_connected() is True
+    dll.fns["WTSQuerySessionInformationW"].state = 4  # WTSDisconnected
+    assert focus._session_connected() is False
+
+
+def test_token_integrity_reads_last_sid_subauthority(monkeypatch):
+    import ctypes
+
+    from psoperator.perception import focus
+
+    rid_ptr = ctypes.pointer(ctypes.c_uint32(0x3000))
+
+    class _Fn:
+        def __init__(self, name):
+            self.name = name
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            if self.name == "OpenProcessToken":
+                return 1
+            if self.name == "GetTokenInformation":
+                ctypes.cast(args[2], ctypes.POINTER(ctypes.c_void_p))[0] = 0x1000
+                return 1
+            if self.name == "GetSidSubAuthorityCount":
+                return ctypes.pointer(ctypes.c_ubyte(2))
+            if self.name == "GetSidSubAuthority":
+                assert args[1] == 1  # count - 1
+                return rid_ptr
+            return 1
+
+    class _Dll:
+        def __getattr__(self, name):
+            return _Fn(name)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: _Dll(), raising=False)
+    assert focus._token_integrity(123) == 0x3000
