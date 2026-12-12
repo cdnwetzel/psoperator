@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from typing import Protocol
+from collections.abc import Sequence
+from typing import Any, Protocol
 
 import httpx
 
@@ -24,13 +25,15 @@ _INPUT_KINDS = frozenset(
 
 
 class Planner(Protocol):
-    def plan(self, snapshot: PerceptionSnapshot, goal: str) -> Action: ...
+    def plan(
+        self, snapshot: PerceptionSnapshot, goal: str, history: Sequence[Any] = ()
+    ) -> Action: ...
 
 
 class RuleBasedPlanner:
     """Deterministic planner useful for isolation and end-to-end smoke tests."""
 
-    def plan(self, snapshot: PerceptionSnapshot, goal: str) -> Action:
+    def plan(self, snapshot: PerceptionSnapshot, goal: str, history: Sequence[Any] = ()) -> Action:
         needle = goal.casefold()
         for element in snapshot.elements:
             if needle in element.label.casefold():
@@ -67,7 +70,7 @@ class LocalElementPlanner:
             headers={"Authorization": f"Bearer {api_key}"},
         )
 
-    def plan(self, snapshot: PerceptionSnapshot, goal: str) -> Action:
+    def plan(self, snapshot: PerceptionSnapshot, goal: str, history: Sequence[Any] = ()) -> Action:
         if not snapshot.elements:
             # Nothing to aim at: a model call could only guess coordinates.
             return Action(
@@ -83,6 +86,14 @@ class LocalElementPlanner:
             }
             for item in snapshot.elements
         ]
+        prior = [
+            {
+                "step": getattr(h, "step", None),
+                "action": getattr(h, "action", None),
+                "decision": getattr(h, "decision", None),
+            }
+            for h in history[-6:]
+        ]
         payload = {
             "model": self._model,
             "messages": [
@@ -90,13 +101,19 @@ class LocalElementPlanner:
                     "role": "system",
                     "content": (
                         "Return exactly one JSON action. Prefer click with a supplied "
-                        "target_element_id; never invent an id. Echo frame_id."
+                        "target_element_id; never invent an id. Echo frame_id. "
+                        "When the goal is complete, return done."
                     ),
                 },
                 {
                     "role": "user",
                     "content": json.dumps(
-                        {"goal": goal, "frame_id": snapshot.frame_id, "elements": elements}
+                        {
+                            "goal": goal,
+                            "frame_id": snapshot.frame_id,
+                            "elements": elements,
+                            "history": prior,
+                        }
                     ),
                 },
             ],

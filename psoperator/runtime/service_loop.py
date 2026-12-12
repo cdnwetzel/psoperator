@@ -1,0 +1,166 @@
+"""R-306 service-mode agent loop (observer → planner → gatekeeper over IPC).
+
+The loop holds no attestation key, IPC secret, or executor: it observes through
+the observer service, asks an element planner for one bound action, and submits
+it to the gatekeeper service. It stops on every outcome other than an executed
+or dry-run step, and it never retries or resubmits.
+
+Exit codes:
+    0  the planner declared ``done``
+    1  ``fail``, a refused/failed decision, planner error, or step budget spent
+    2  observer unavailable or invalid configuration
+    3  outcome unknown — a mutating request was sent and its reply was lost or
+       malformed, so it may have executed and must not be resubmitted
+"""
+
+from __future__ import annotations
+
+import socket
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from psoperator.common.ipc import IPCError, recv_json, send_json
+from psoperator.common.schema import AttestedSnapshot, PerceptionSnapshot
+from psoperator.planning.planner import Planner
+from psoperator.runtime.actions import ActionKind
+from psoperator.services.observer_client import ObserverUnavailable
+
+EXIT_DONE = 0
+EXIT_FAILED = 1
+EXIT_UNAVAILABLE = 2
+EXIT_OUTCOME_UNKNOWN = 3
+
+_CONTINUE_KINDS = frozenset({"executed", "dry-run"})
+
+
+@dataclass(frozen=True)
+class StepSummary:
+    step: int
+    action: str
+    decision: str
+    reason: str = ""
+
+    def line(self) -> str:
+        return f"step {self.step}: {self.action} -> {self.decision} ({self.reason})"
+
+
+@dataclass
+class ServiceLoopResult:
+    exit_code: int
+    reason: str
+    steps: list[StepSummary] = field(default_factory=list)
+    outcome_unknown: bool = False
+
+
+def _send_and_recv(
+    host: str, port: int, payload: dict[str, Any], timeout_s: float
+) -> dict[str, Any]:
+    """Connect first (a failure here cannot have executed anything), then send.
+
+    Splitting connect from send/recv is what lets :class:`ServiceLoop` tell a
+    refused connection apart from a lost reply after the action went out.
+    """
+    with socket.create_connection((host, port), timeout=timeout_s) as sock:
+        sock.settimeout(timeout_s)
+        send_json(sock, payload)
+        return recv_json(sock)
+
+
+class ServiceLoop:
+    def __init__(
+        self,
+        observer: Any,
+        planner: Planner,
+        gatekeeper_host: str = "127.0.0.1",
+        gatekeeper_port: int = 8766,
+        *,
+        ipc_timeout_s: float = 10.0,
+        transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] = _send_and_recv,
+    ) -> None:
+        if not (0 < ipc_timeout_s <= 3600):
+            raise ValueError("ipc_timeout_s must be positive and <= 3600")
+        self._observer = observer
+        self._planner = planner
+        self._host = gatekeeper_host
+        self._port = gatekeeper_port
+        self._timeout_s = ipc_timeout_s
+        self._transport = transport
+
+    def run(self, goal: str, max_steps: int = 12) -> ServiceLoopResult:
+        if max_steps < 1:
+            return ServiceLoopResult(EXIT_FAILED, "max_steps must be >= 1")
+        history: list[StepSummary] = []
+        for step in range(1, max_steps + 1):
+            try:
+                attestation: AttestedSnapshot = self._observer.observe()
+            except ObserverUnavailable as exc:
+                return ServiceLoopResult(EXIT_UNAVAILABLE, f"observer unavailable: {exc}", history)
+            snapshot: PerceptionSnapshot = attestation.snapshot
+            try:
+                action = self._planner.plan(snapshot, goal, history)
+            except Exception as exc:
+                return ServiceLoopResult(
+                    EXIT_FAILED, f"planner error: {type(exc).__name__}: {exc}", history
+                )
+
+            if action.kind is ActionKind.DONE:
+                history.append(StepSummary(step, "done", "done", "planner finished"))
+                return ServiceLoopResult(EXIT_DONE, "done", history)
+            if action.kind is ActionKind.FAIL:
+                reason = action.reason or "planner failed"
+                history.append(StepSummary(step, "fail", "failed", reason))
+                return ServiceLoopResult(EXIT_FAILED, reason, history)
+
+            payload = {
+                "action": action.to_dict(),
+                "attestation": attestation.model_dump(mode="json"),
+                "context": {},
+            }
+            try:
+                reply = self._transport(self._host, self._port, payload, self._timeout_s)
+            except OSError as exc:
+                # Connect/send/recv socket failure after entering the transport:
+                # treat as unknown unless the planner's action was read-only.
+                if action.kind in (ActionKind.WAIT,):
+                    return ServiceLoopResult(EXIT_FAILED, f"transport error: {exc}", history)
+                return ServiceLoopResult(
+                    EXIT_OUTCOME_UNKNOWN,
+                    f"outcome unknown: gatekeeper reply lost ({exc})",
+                    history,
+                    outcome_unknown=True,
+                )
+            except IPCError as exc:
+                return ServiceLoopResult(
+                    EXIT_OUTCOME_UNKNOWN,
+                    f"outcome unknown: malformed gatekeeper reply ({exc})",
+                    history,
+                    outcome_unknown=True,
+                )
+
+            if reply.get("ok") is not True or not isinstance(reply.get("decision"), dict):
+                reason = str(reply.get("error") or "gatekeeper rejected the request")
+                history.append(StepSummary(step, action.kind.value, "refused", reason))
+                return ServiceLoopResult(EXIT_FAILED, reason, history)
+
+            decision = reply["decision"]
+            kind = str(decision.get("kind") or "")
+            reason = str(decision.get("reason") or "")
+            history.append(StepSummary(step, action.kind.value, kind, reason))
+            if kind not in _CONTINUE_KINDS:
+                return ServiceLoopResult(EXIT_FAILED, f"stopped: {kind}: {reason}", history)
+
+        return ServiceLoopResult(
+            EXIT_FAILED, f"step budget exhausted after {max_steps} steps", history
+        )
+
+
+__all__ = [
+    "EXIT_DONE",
+    "EXIT_FAILED",
+    "EXIT_OUTCOME_UNKNOWN",
+    "EXIT_UNAVAILABLE",
+    "ServiceLoop",
+    "ServiceLoopResult",
+    "StepSummary",
+]
