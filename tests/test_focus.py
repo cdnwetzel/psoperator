@@ -187,6 +187,43 @@ def test_executor_cli_requires_focus_before_opening_backend(tmp_path, monkeypatc
     assert "requires --focus-hwnd" in capsys.readouterr().err
 
 
+def test_session_connected_checks_wts_state_and_arity(monkeypatch):
+    import ctypes
+
+    from psoperator.perception import focus
+
+    class _Fn:
+        def __init__(self, name, state=0):
+            self.name = name
+            self.state = state
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            if self.name == "WTSQuerySessionInformationW":
+                assert len(args) == len(self.argtypes) == 5
+                self._buf = ctypes.c_uint32(self.state)
+                state_ptr = ctypes.cast(args[3], ctypes.POINTER(ctypes.c_void_p))
+                state_ptr[0] = ctypes.addressof(self._buf)
+                ctypes.cast(args[4], ctypes.POINTER(ctypes.c_uint32))[0] = 4
+                return 1
+            return 1
+
+    class _Dll:
+        def __init__(self):
+            self.fns = {}
+
+        def __getattr__(self, name):
+            return self.fns.setdefault(name, _Fn(name))
+
+    dll = _Dll()
+    monkeypatch.setattr(focus.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: dll, raising=False)
+    assert focus._session_connected() is True
+    dll.fns["WTSQuerySessionInformationW"].state = 4  # WTSDisconnected
+    assert focus._session_connected() is False
+
+
 def test_token_integrity_reads_last_sid_subauthority(monkeypatch):
     import ctypes
 

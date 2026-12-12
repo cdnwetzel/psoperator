@@ -199,8 +199,8 @@ class Win32FocusProbe:
 
         fg = int(user32.GetForegroundWindow() or 0)
         focus = 0
-        if fg:
-            tid = user32.GetWindowThreadProcessId(fg, None)
+        tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        if tid:
             gui = _GuiInfo()
             gui.cbSize = ctypes.sizeof(_GuiInfo)
             if user32.GetGUIThreadInfo(tid, ctypes.byref(gui)):
@@ -222,7 +222,7 @@ class Win32FocusProbe:
             executor_integrity=_own_integrity(),
             foreground_root=fg_root,
             focus_root=root(focus),
-            foreground_instance=instance_of(fg) if fg else None,
+            foreground_instance=fg_instance,
             foreground_integrity=_process_integrity(pid_of_fg) if fg else None,
         )
 
@@ -262,14 +262,13 @@ def _session_connected() -> bool:
         w.HANDLE,
         w.DWORD,
         w.DWORD,
-        w.DWORD,
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(w.DWORD),
     )
     _proto(wts, "WTSFreeMemory", None, ctypes.c_void_p)
     buf = ctypes.c_void_p()
     size = w.DWORD(0)
-    # WTS_CURRENT_SESSION (0xFFFFFFFF), WTSConnectState (8), WTS_CONNECTED (0)
+    # WTS_CURRENT_SESSION (0xFFFFFFFF), WTSConnectState (8), WTSActive (0)
     if not wts.WTSQuerySessionInformationW(
         None, 0xFFFFFFFF, 8, ctypes.byref(buf), ctypes.byref(size)
     ):
