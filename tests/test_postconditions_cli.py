@@ -5,17 +5,47 @@ from __future__ import annotations
 import json
 import time
 
+from PIL import Image
+
 from psoperator import cli
 from psoperator.common.attestation import (
     AttestationKey,
     SnapshotSigner,
     provision_attestation_key,
 )
+from psoperator.common.schema import PerceptionSnapshot, UIElementRef
 from psoperator.config import load_config
 from psoperator.gatekeeper.audit import verify
+from psoperator.perception.capture import Frame
 from psoperator.runtime.postconditions import Postcondition
 from psoperator.services.gatekeeper import GatekeeperService
-from tests.test_postconditions import EPOCH, _envelope, _snapshot
+
+EPOCH = "e" * 64
+KEY = AttestationKey("observer-v1", b"s" * 32)
+
+
+def _snapshot(frame_id: int, saved: bool = False) -> PerceptionSnapshot:
+    img = Frame.from_image(frame_id, Image.new("RGB", (80, 40), "white" if saved else "black"))
+    return PerceptionSnapshot(
+        frame_id=frame_id,
+        captured_at=1000.0 + frame_id,
+        frame_hash=img.sha256,
+        screen_size=img.image.size,
+        elements=(
+            UIElementRef(
+                element_id="el-0",
+                frame_id=frame_id,
+                label="Saved (unmodified)" if saved else "Save",
+                bbox=(5, 5, 9, 9),
+                source="a11y",
+            ),
+        ),
+    )
+
+
+def _envelope(frame_id: int):
+    snap = _snapshot(frame_id)
+    return SnapshotSigner(KEY, observer_epoch=EPOCH).sign(snap, issued_at=snap.captured_at)
 
 
 def test_parse_postconditions_cli(tmp_path):
