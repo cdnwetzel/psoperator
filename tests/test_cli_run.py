@@ -194,6 +194,52 @@ def test_journey_step_frame_change_refuses_without_calling_gatekeeper(workdir, m
     assert json.loads(capsys.readouterr().out)["reason_code"] == "frame_changed"
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"expected_frame_id": 0, "expected_frame_hash": f"{1:064x}"},
+        {"expected_frame_id": True, "expected_frame_hash": f"{1:064x}"},
+        {"expected_frame_id": 1},
+        {"expected_frame_hash": f"{1:064x}"},
+    ],
+)
+def test_journey_step_missing_or_falsy_frame_evidence_is_refused(
+    workdir, monkeypatch, capsys, extra
+):
+    monkeypatch.setattr("psoperator.cli.ObserverClient", lambda *a, **k: _FakeObserver({}))
+
+    def _forbidden(*a):
+        raise AssertionError("gatekeeper must not be called without valid frame evidence")
+
+    monkeypatch.setattr("psoperator.runtime.service_loop._send_and_recv", _forbidden)
+    req = json.dumps(
+        {"op": "act", "action": {"kind": "click", "target_element_id": "btn-save"}, **extra}
+    )
+    assert main(["journey-step", "--request", req]) == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] in (
+        "missing_frame_evidence",
+        "frame_changed",
+    )
+
+
+def test_journey_step_hash_only_mismatch_is_refused(workdir, monkeypatch, capsys):
+    monkeypatch.setattr("psoperator.cli.ObserverClient", lambda *a, **k: _FakeObserver({}))
+    monkeypatch.setattr(
+        "psoperator.runtime.service_loop._send_and_recv",
+        lambda *a: (_ for _ in ()).throw(AssertionError("no gatekeeper call")),
+    )
+    req = json.dumps(
+        {
+            "op": "act",
+            "expected_frame_id": 1,
+            "expected_frame_hash": "f" * 64,
+            "action": {"kind": "click", "target_element_id": "btn-save"},
+        }
+    )
+    assert main(["journey-step", "--request", req]) == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] == "frame_changed"
+
+
 def test_config_rejects_non_finite_model_timeout(monkeypatch):
     from psoperator.config import PSOperatorConfig
 

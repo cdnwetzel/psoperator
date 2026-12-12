@@ -280,6 +280,8 @@ def _run_agent_task(
                         {
                             "step": s.step,
                             "action": s.action,
+                            "target": s.target,
+                            "detail": s.detail,
                             "decision": s.decision,
                             "reason": s.reason,
                         }
@@ -312,6 +314,9 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
         payload = json.loads(raw)
     except ValueError as exc:
         print(json.dumps({"error": f"invalid JSON: {exc}"}))
+        return EXIT_FAILED
+    if not isinstance(payload, dict):
+        print(json.dumps({"error": "request must be a JSON object"}))
         return EXIT_FAILED
     op = payload.get("op")
     observer = ObserverClient(
@@ -352,14 +357,24 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
     if op == "act":
         try:
             action_spec = dict(payload["action"])
-            expected_frame = payload.get("expected_frame_id") or action_spec.get("frame_id")
+            expected_frame = payload.get("expected_frame_id")
             expected_hash = payload.get("expected_frame_hash")
-            if expected_frame is None or expected_hash is None:
+            if (
+                type(expected_frame) is not int
+                or not isinstance(expected_hash, str)
+                or not expected_hash
+            ):
                 print(json.dumps({"decision": "refused", "reason_code": "missing_frame_evidence"}))
+                return EXIT_FAILED
+            if (
+                action_spec.get("frame_id") is not None
+                and action_spec["frame_id"] != expected_frame
+            ):
+                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
                 return EXIT_FAILED
             attestation = observer.observe()
             snap = attestation.snapshot
-            if int(expected_frame) != snap.frame_id or expected_hash != snap.frame_hash:
+            if expected_frame != snap.frame_id or expected_hash != snap.frame_hash:
                 print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
                 return EXIT_FAILED
             if "kind" in action_spec and "action" not in action_spec:
