@@ -212,7 +212,7 @@ class Win32FocusProbe:
         pid = instance[0] if instance else None
         pid_of_fg = fg_instance[0] if fg_instance else None
         return FocusObservation(
-            interactive_desktop=_on_interactive_desktop(user32),
+            interactive_desktop=_on_interactive_desktop(user32) and _session_connected(),
             target_alive=alive,
             target_visible=bool(user32.IsWindowVisible(hwnd)) if alive else False,
             target_minimized=bool(user32.IsIconic(target_root)) if target_root else False,
@@ -245,6 +245,45 @@ def _on_interactive_desktop(user32) -> bool:
         return buf.value.lower() == "default"
     finally:
         user32.CloseDesktop(desk)
+
+
+def _session_connected() -> bool:
+    """Fail closed when the RDP/console session is disconnected or unknown."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes as w
+
+    wts = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    _proto(
+        wts,
+        "WTSQuerySessionInformationW",
+        w.BOOL,
+        w.HANDLE,
+        w.DWORD,
+        w.DWORD,
+        w.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(w.DWORD),
+    )
+    _proto(wts, "WTSFreeMemory", None, ctypes.c_void_p)
+    buf = ctypes.c_void_p()
+    size = w.DWORD(0)
+    # WTS_CURRENT_SESSION (0xFFFFFFFF), WTSConnectState (8), WTS_CONNECTED (0)
+    if not wts.WTSQuerySessionInformationW(
+        None, 0xFFFFFFFF, 8, ctypes.byref(buf), ctypes.byref(size)
+    ):
+        return False
+    try:
+        state = (
+            int(ctypes.cast(buf, ctypes.POINTER(w.DWORD))[0])
+            if buf.value and size.value >= 4
+            else -1
+        )
+        return state == 0
+    finally:
+        if buf.value:
+            wts.WTSFreeMemory(buf)
 
 
 def _proto(dll, name: str, restype, *argtypes) -> None:
@@ -318,7 +357,5 @@ def _token_integrity(process_handle: int) -> int | None:
     finally:
         kernel32.CloseHandle(token)
 
-
-__all__ = ["FocusCheckError", "FocusGuard", "FocusObservation", "Win32FocusProbe", "verify_focus"]
 
 __all__ = ["FocusCheckError", "FocusGuard", "FocusObservation", "Win32FocusProbe", "verify_focus"]

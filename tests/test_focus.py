@@ -182,7 +182,8 @@ def test_executor_cli_requires_focus_before_opening_backend(tmp_path, monkeypatc
 
     monkeypatch.setattr(cli, "build_executor", _no_build)
     assert cli.main(["executor", "--backend", "pynput"]) == 2
-    assert cli.main(["executor", "--backend", "ch9329", "--focus-hwnd", "0"]) == 2
+    assert cli.main(["executor", "--backend", "pynput", "--focus-hwnd", "0"]) == 2
+    assert cli.main(["executor", "--backend", "ch9329", "--focus-hwnd", "100"]) == 2
     assert "requires --focus-hwnd" in capsys.readouterr().err
 
 

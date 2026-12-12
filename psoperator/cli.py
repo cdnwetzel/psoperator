@@ -131,6 +131,13 @@ def _run_executor(
     selected = backend or config.executor_backend
     focus_guard = None
     if selected != "dryrun":
+        if selected == "ch9329" and focus_hwnd is not None:
+            print(
+                "--focus-hwnd checks local Win32 state and cannot verify an out-of-band "
+                "ch9329 target; verify target focus via UVC/target-side evidence",
+                file=sys.stderr,
+            )
+            return 2
         if focus_hwnd is not None:
             if focus_hwnd <= 0:
                 print("--focus-hwnd must be a positive integer", file=sys.stderr)
