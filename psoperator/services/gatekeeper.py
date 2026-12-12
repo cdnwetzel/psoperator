@@ -10,15 +10,17 @@ refused at this door and never reaches ``request_action``.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 from psoperator.common.ipc import IPCServer
-from psoperator.common.schema import AttestedSnapshot
+from psoperator.common.schema import LOWER_SHA256_PATTERN, AttestedSnapshot
 from psoperator.gatekeeper.attestation_gate import AttestationGate, EnvelopeRejected
 from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.risk import ActionContext
 from psoperator.runtime.actions import parse_action
 from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.runtime.postconditions import MAX_POSTCONDITIONS, Postcondition
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,17 @@ class GatekeeperService:
             attestation = AttestedSnapshot.model_validate(request["attestation"])
             action = parse_action(json.dumps(request["action"]))
             context = ActionContext(**request.get("context", {}))
+            raw_conds = request.get("postconditions")
+            if raw_conds is None:
+                raw_conds = []
+            if not isinstance(raw_conds, list) or len(raw_conds) > MAX_POSTCONDITIONS:
+                raise ValueError(f"postconditions must be a list of at most {MAX_POSTCONDITIONS}")
+            postconditions = [Postcondition.model_validate(c) for c in raw_conds]
+            before_hash = request.get("before_frame_hash")
+            if before_hash is not None and not (
+                isinstance(before_hash, str) and re.fullmatch(LOWER_SHA256_PATTERN, before_hash)
+            ):
+                raise ValueError("invalid before_frame_hash")
         except Exception as exc:
             return {"ok": False, "error": f"invalid request: {type(exc).__name__}: {exc}"}
 
@@ -66,7 +79,13 @@ class GatekeeperService:
         # R-306: an untrusted client gets only element-bound input of the
         # supported kinds; the in-process loop keeps its looser rules.
         decision = self._gatekeeper.request_action(
-            action, frame, context, snapshot, require_bound_input=True
+            action,
+            frame,
+            context,
+            snapshot,
+            require_bound_input=True,
+            postconditions=postconditions,
+            before_frame_hash=before_hash,
         )
         return {
             "ok": True,
@@ -79,6 +98,9 @@ class GatekeeperService:
                 "reason": decision.reason,
                 "outcome": decision.outcome,
                 "approved": decision.approved,
+                "before_frame_hash": snapshot.frame_hash,
+                "after_frame_hash": getattr(decision, "after_frame_hash", None),
+                "postcondition_result": getattr(decision, "postcondition_result", ""),
             },
         }
 

@@ -18,6 +18,7 @@ Pipeline, all deterministic, all audited:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 
@@ -37,6 +38,11 @@ from psoperator.gatekeeper.risk import (
 from psoperator.perception.capture import Frame
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.runtime.postconditions import (
+    MAX_POSTCONDITIONS,
+    Postcondition,
+    evaluate_postconditions,
+)
 
 
 class DecisionKind(str, Enum):
@@ -47,6 +53,8 @@ class DecisionKind(str, Enum):
     KILL_SWITCHED = "kill-switched"
     DENIED = "denied"
     EXECUTION_FAILED = "execution-failed"
+    POSTCONDITION_FAILED = "postcondition-failed"
+    POSTCONDITION_UNVERIFIED = "postcondition-unverified"
     DONE = "done"
     FAILED = "failed"
 
@@ -108,6 +116,8 @@ class Decision:
     approver: str
     reason: str
     outcome: str = ""
+    after_frame_hash: str | None = None
+    postcondition_result: str = ""
 
     @property
     def approved(self) -> bool:
@@ -125,11 +135,13 @@ class Gatekeeper:
         freshness: FreshnessTracker,
         approval_backend: ApprovalBackend | None = None,
         executor: Executor | None = None,
+        post_observer: Callable[[], PerceptionSnapshot] | None = None,
     ) -> None:
         self._config = config
         self._freshness = freshness
         self._approval = approval_backend or CLIApproval()
         self._executor = executor or DryRunExecutor()
+        self._post_observer = post_observer
         self._audit = AuditLog(config.audit_log_path)
         self._policy = load_policy(config.risk_policy_path)
 
@@ -164,6 +176,8 @@ class Gatekeeper:
         snapshot: PerceptionSnapshot | None = None,
         *,
         require_bound_input: bool = False,
+        postconditions: Sequence[Postcondition] = (),
+        before_frame_hash: str | None = None,
     ) -> Decision:
         # 1. global stop — fail closed, including terminal/no-op actions
         if killswitch.is_engaged(self._config.kill_switch_path):
@@ -174,6 +188,26 @@ class Gatekeeper:
                 approver="gatekeeper",
                 reason="kill switch engaged",
                 frame=frame,
+            )
+
+        # 1b. Refuse unverifiable requests before approval or real input.
+        if len(postconditions) > MAX_POSTCONDITIONS:
+            return self._record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                "gatekeeper",
+                f"at most {MAX_POSTCONDITIONS} postconditions allowed",
+                frame,
+            )
+        if postconditions and self._executor.name != "dry-run" and self._post_observer is None:
+            return self._record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                "gatekeeper",
+                "postconditions require a configured post-action observer",
+                frame,
             )
 
         # 2. freshness — fail closed
@@ -266,8 +300,32 @@ class Gatekeeper:
 
         # 5. terminal actions never touch devices
         if action.kind is ActionKind.DONE:
+            unmet: tuple[str, ...] = ()
+            if postconditions and snapshot is not None:
+                unmet = evaluate_postconditions(
+                    postconditions, None, snapshot, baseline_hash=before_frame_hash
+                )
+            elif postconditions:
+                unmet = ("missing-snapshot",)
+            if unmet:
+                detail = ", ".join(unmet)
+                return self._record(
+                    DecisionKind.POSTCONDITION_FAILED,
+                    action,
+                    risk,
+                    "auto:terminal",
+                    f"done postconditions unmet: {detail}",
+                    frame,
+                    postcondition_result=f"failed:unmet:{detail}",
+                )
             return self._record(
-                DecisionKind.DONE, action, risk, "auto:terminal", "task complete", frame
+                DecisionKind.DONE,
+                action,
+                risk,
+                "auto:terminal",
+                "task complete",
+                frame,
+                postcondition_result="passed" if postconditions else "",
             )
         if action.kind is ActionKind.FAIL:
             return self._record(
@@ -321,7 +379,82 @@ class Gatekeeper:
                 frame,
             )
         kind = DecisionKind.DRY_RUN if self._executor.name == "dry-run" else DecisionKind.EXECUTED
-        return self._record(kind, action, risk, approver, "ok", frame, outcome=outcome)
+        if kind is DecisionKind.DRY_RUN or self._post_observer is None:
+            return self._record(
+                kind,
+                action,
+                risk,
+                approver,
+                "ok",
+                frame,
+                outcome=outcome,
+                postcondition_result="skipped:dry-run" if postconditions else "",
+            )
+        return self._verify_postconditions(
+            action, risk, approver, frame, snapshot, postconditions, outcome
+        )
+
+    def _verify_postconditions(
+        self,
+        action: Action,
+        risk: RiskAssessment,
+        approver: str,
+        frame: Frame,
+        snapshot: PerceptionSnapshot | None,
+        postconditions: Sequence[Postcondition],
+        outcome: str,
+    ) -> Decision:
+        # R-302: missing/stale after-frames leave outcome unknown; unmet checks fail.
+        def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
+            return self._record(
+                DecisionKind.POSTCONDITION_UNVERIFIED,
+                action,
+                risk,
+                approver,
+                reason,
+                frame,
+                outcome=outcome,
+                after_frame_hash=after_hash,
+                postcondition_result=f"failed:{code}",
+            )
+
+        assert self._post_observer is not None
+        try:
+            after = self._post_observer()
+        except Exception as exc:
+            return unverified(
+                "observation-error", f"post-action observation failed: {type(exc).__name__}: {exc}"
+            )
+        if snapshot is None or after.frame_id <= frame.frame_id:
+            code = "missing-snapshot" if snapshot is None else "stale-after-frame"
+            return unverified(
+                code, f"cannot verify postconditions on frame {after.frame_id}", after.frame_hash
+            )
+        unmet = evaluate_postconditions(postconditions, snapshot, after)
+        if unmet:
+            detail = ", ".join(unmet)
+            return self._record(
+                DecisionKind.POSTCONDITION_FAILED,
+                action,
+                risk,
+                approver,
+                f"postconditions unmet: {detail}",
+                frame,
+                outcome=outcome,
+                after_frame_hash=after.frame_hash,
+                postcondition_result=f"failed:unmet:{detail}",
+            )
+        return self._record(
+            DecisionKind.EXECUTED,
+            action,
+            risk,
+            approver,
+            "ok",
+            frame,
+            outcome=outcome,
+            after_frame_hash=after.frame_hash,
+            postcondition_result="passed" if postconditions else "",
+        )
 
     # --------------------------------------------------------------- internals
     def _record(
@@ -333,9 +466,11 @@ class Gatekeeper:
         reason: str,
         frame: Frame,
         outcome: str = "",
+        after_frame_hash: str | None = None,
+        postcondition_result: str = "",
     ) -> Decision:
         d = Decision(
-            kind=kind, action=action, risk=risk, approver=approver, reason=reason, outcome=outcome
+            kind, action, risk, approver, reason, outcome, after_frame_hash, postcondition_result
         )
         self._audit.append(
             frame_id=action.frame_id,
@@ -345,5 +480,8 @@ class Gatekeeper:
             decision=kind.value,
             approver=approver,
             reason=reason,
+            after_frame_hash=after_frame_hash,
+            postcondition_result=postcondition_result,
+            execution_result=outcome,
         )
         return d

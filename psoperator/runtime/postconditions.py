@@ -1,0 +1,66 @@
+"""R-302 explicit postconditions verified against fresh attested snapshots."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from psoperator.common.schema import PerceptionSnapshot
+
+_VALUE_KINDS = frozenset({"text_present", "text_absent", "element_present", "element_absent"})
+MAX_POSTCONDITIONS = 16
+
+
+class Postcondition(BaseModel):
+    """One deterministic check over an after-action attested snapshot."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: str = Field(
+        pattern="^(text_present|text_absent|element_present|element_absent|frame_changed|frame_unchanged)$"
+    )
+    value: str = Field(default="", max_length=512)
+
+    @model_validator(mode="after")
+    def _value_required_for_state_checks(self) -> "Postcondition":
+        if self.kind in _VALUE_KINDS and not self.value.strip():
+            raise ValueError(f"{self.kind} requires a non-empty value")
+        return self
+
+
+def evaluate_postconditions(
+    conditions: Sequence[Postcondition],
+    before: PerceptionSnapshot | None,
+    after: PerceptionSnapshot,
+    *,
+    baseline_hash: str | None = None,
+) -> tuple[str, ...]:
+    """Return unmet conditions in order; empty means passed. Missing baseline fails delta checks."""
+    if len(conditions) > MAX_POSTCONDITIONS:
+        raise ValueError(f"at most {MAX_POSTCONDITIONS} postconditions per action")
+    labels = tuple(e.label.casefold() for e in after.elements)
+    element_ids = frozenset(e.element_id for e in after.elements)
+    base_hash = baseline_hash or (before.frame_hash if before is not None else None)
+    unmet: list[str] = []
+    for cond in conditions:
+        needle = cond.value.casefold()
+        ok = True
+        if cond.kind == "text_present":
+            ok = any(needle in label for label in labels)
+        elif cond.kind == "text_absent":
+            ok = not any(needle in label for label in labels)
+        elif cond.kind == "element_present":
+            ok = cond.value in element_ids
+        elif cond.kind == "element_absent":
+            ok = cond.value not in element_ids
+        elif cond.kind == "frame_changed":
+            ok = base_hash is not None and after.frame_hash != base_hash
+        elif cond.kind == "frame_unchanged":
+            ok = base_hash is not None and after.frame_hash == base_hash
+        if not ok:
+            unmet.append(f"{cond.kind}:{cond.value}" if cond.value else cond.kind)
+    return tuple(unmet)
+
+
+__all__ = ["MAX_POSTCONDITIONS", "Postcondition", "evaluate_postconditions"]

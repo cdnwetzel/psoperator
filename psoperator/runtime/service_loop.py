@@ -16,7 +16,7 @@ Exit codes:
 from __future__ import annotations
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -24,6 +24,7 @@ from psoperator.common.ipc import IPCError, recv_json, send_json
 from psoperator.common.schema import AttestedSnapshot, PerceptionSnapshot
 from psoperator.planning.planner import Planner
 from psoperator.runtime.actions import ActionKind
+from psoperator.runtime.postconditions import Postcondition
 from psoperator.services.observer_client import ObserverUnavailable
 
 EXIT_DONE = 0
@@ -42,13 +43,19 @@ class StepSummary:
     reason: str = ""
     target: str = ""
     detail: str = ""
+    before_frame_hash: str = ""
+    after_frame_hash: str = ""
+    postcondition_result: str = ""
 
     def line(self) -> str:
         return f"step {self.step}: {self.action} -> {self.decision} ({self.reason})"
 
 
-def _summarize_action(step: int, action: Any, decision: str, reason: str) -> StepSummary:
+def _summarize_action(
+    step: int, action: Any, decision: str, reason: str, evidence: dict[str, Any] | None = None
+) -> StepSummary:
     detail = action.text or ("+".join(action.keys) if action.keys else "")
+    ev = evidence or {}
     return StepSummary(
         step=step,
         action=action.kind.value,
@@ -56,6 +63,9 @@ def _summarize_action(step: int, action: Any, decision: str, reason: str) -> Ste
         reason=reason,
         target=action.target_element_id or "",
         detail=detail[:120],
+        before_frame_hash=str(ev.get("before_frame_hash") or ""),
+        after_frame_hash=str(ev.get("after_frame_hash") or ""),
+        postcondition_result=str(ev.get("postcondition_result") or ""),
     )
 
 
@@ -87,6 +97,7 @@ class ServiceLoop:
         *,
         ipc_timeout_s: float = 10.0,
         transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] | None = None,
+        postconditions: Sequence[Postcondition] = (),
     ) -> None:
         if not (0 < ipc_timeout_s <= 3600):
             raise ValueError("ipc_timeout_s must be positive and <= 3600")
@@ -96,11 +107,13 @@ class ServiceLoop:
         self._port = gatekeeper_port
         self._timeout_s = ipc_timeout_s
         self._transport = transport if transport is not None else _send_and_recv
+        self._postconditions = tuple(postconditions)
 
     def run(self, goal: str, max_steps: int = 12) -> ServiceLoopResult:
         if max_steps < 1:
             return ServiceLoopResult(EXIT_FAILED, "max_steps must be >= 1")
         history: list[StepSummary] = []
+        last_before_hash: str | None = None
         for step in range(1, max_steps + 1):
             try:
                 attestation: AttestedSnapshot = self._observer.observe()
@@ -119,6 +132,14 @@ class ServiceLoop:
                 "attestation": attestation.model_dump(mode="json"),
                 "context": {},
             }
+            if self._postconditions and action.kind is ActionKind.DONE:
+                # Task-level postconditions gate completion, not intermediate steps.
+                payload["postconditions"] = [
+                    p.model_dump(mode="json") for p in self._postconditions
+                ]
+                if last_before_hash is not None:
+                    payload["before_frame_hash"] = last_before_hash
+            last_before_hash = snapshot.frame_hash
             try:
                 reply = self._transport(self._host, self._port, payload, self._timeout_s)
             except OSError as exc:
@@ -148,11 +169,22 @@ class ServiceLoop:
             decision = reply["decision"]
             kind = str(decision.get("kind") or "")
             reason = str(decision.get("reason") or "")
-            history.append(_summarize_action(step, action, kind, reason))
+            history.append(_summarize_action(step, action, kind, reason, decision))
             if action.kind is ActionKind.DONE and kind == "done":
+                if self._postconditions and decision.get("postcondition_result") != "passed":
+                    return ServiceLoopResult(
+                        EXIT_FAILED, "done without verified postconditions", history
+                    )
                 return ServiceLoopResult(EXIT_DONE, reason or "done", history)
             if action.kind is ActionKind.FAIL and kind == "failed":
                 return ServiceLoopResult(EXIT_FAILED, reason, history)
+            if kind == "postcondition-unverified":
+                return ServiceLoopResult(
+                    EXIT_OUTCOME_UNKNOWN,
+                    f"outcome unknown: {reason}",
+                    history,
+                    outcome_unknown=True,
+                )
             if kind not in _CONTINUE_KINDS:
                 return ServiceLoopResult(EXIT_FAILED, f"stopped: {kind}: {reason}", history)
 

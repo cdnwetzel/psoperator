@@ -131,7 +131,17 @@ def _run_gatekeeper(config: PSOperatorConfig) -> int:
     secret = load_or_create_secret(config.ipc_secret_path)
     freshness = FreshnessTracker()
     executor = RemoteExecutor(config.executor_host, config.executor_port, secret)
-    gatekeeper = Gatekeeper(config, freshness, CLIApproval(), executor)
+    post_observer_client = ObserverClient(
+        config.observer_host, config.observer_port, timeout=config.observer_timeout_s
+    )
+
+    def _after_snap():
+        # R-203: post-action evidence is authenticated and watermarked too.
+        envelope = post_observer_client.observe()
+        gate.admit(envelope)
+        return envelope.snapshot
+
+    gatekeeper = Gatekeeper(config, freshness, CLIApproval(), executor, post_observer=_after_snap)
 
     # R-203: the service authenticates observer envelopes, so it cannot start
     # without the observer's attestation key. Fail closed rather than serve an
@@ -284,6 +294,9 @@ def _run_agent_task(
                             "detail": s.detail,
                             "decision": s.decision,
                             "reason": s.reason,
+                            "before_frame_hash": s.before_frame_hash or None,
+                            "after_frame_hash": s.after_frame_hash or None,
+                            "postcondition_result": s.postcondition_result or None,
                         }
                         for s in result.steps
                     ],
@@ -411,16 +424,27 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             return EXIT_FAILED
         kind = str(reply["decision"].get("kind") or "")
         approved = kind in ("executed", "dry-run")
-        decision = "approved" if approved else "refused"
+        decision = (
+            "approved"
+            if approved
+            else "outcome_unknown"
+            if kind == "postcondition-unverified"
+            else "refused"
+        )
         print(
             json.dumps(
                 {
                     "decision": decision,
                     "reason_code": kind or "unknown",
                     "detail": reply["decision"].get("reason"),
+                    "before_frame_hash": reply["decision"].get("before_frame_hash"),
+                    "after_frame_hash": reply["decision"].get("after_frame_hash"),
+                    "postcondition_result": reply["decision"].get("postcondition_result"),
                 }
             )
         )
+        if decision == "outcome_unknown":
+            return EXIT_OUTCOME_UNKNOWN
         return 0 if approved else EXIT_FAILED
     print(json.dumps({"error": f"unsupported op {op!r}"}))
     return EXIT_FAILED
