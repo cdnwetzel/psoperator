@@ -3,20 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from psoperator.common.schema import PerceptionSnapshot
 
-PostconditionKind = Literal[
-    "text_present",
-    "text_absent",
-    "element_present",
-    "element_absent",
-    "frame_changed",
-    "frame_unchanged",
-]
 _VALUE_KINDS = frozenset({"text_present", "text_absent", "element_present", "element_absent"})
 MAX_POSTCONDITIONS = 16
 
@@ -26,7 +17,9 @@ class Postcondition(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    kind: PostconditionKind
+    kind: str = Field(
+        pattern="^(text_present|text_absent|element_present|element_absent|frame_changed|frame_unchanged)$"
+    )
     value: str = Field(default="", max_length=512)
 
     @model_validator(mode="after")

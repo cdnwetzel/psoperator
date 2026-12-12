@@ -57,8 +57,9 @@ def _envelope(frame_id: int, saved: bool = False, at: float | None = None):
 
 
 def test_schema_and_evaluator():
-    with pytest.raises(ValueError):
-        _pc("text_present", "  ")
+    for bad in (("text_present", "  "), ("bogus", "x")):
+        with pytest.raises(ValueError):
+            _pc(*bad)
     conds = [
         _pc("text_present", "unmodified"),
         _pc("element_present", "el-0"),
@@ -125,11 +126,12 @@ def test_executed_postconditions_record_before_after_hashes_and_fail_closed(tmp_
     click = Action(ActionKind.CLICK, 1, target_element_id="el-0")
     ok = _submit(service, _envelope(1), click, [_pc("text_present", "unmodified")])
     after_hash = _snapshot(2, True).frame_hash
-    assert ok["decision"]["kind"] == "executed"
-    assert ok["decision"]["postcondition_result"] == "passed"
-    assert ok["decision"]["after_frame_hash"] == after_hash
-
-    # App stays saved; the inverted condition fails on unmet checks, never retried.
+    got = ok["decision"]
+    assert (got["kind"], got["postcondition_result"], got["after_frame_hash"]) == (
+        "executed",
+        "passed",
+        after_hash,
+    )
     state["after_id"] = 3
     bad = _submit(
         service,
@@ -143,10 +145,9 @@ def test_executed_postconditions_record_before_after_hashes_and_fail_closed(tmp_
 
     rows = [json.loads(line) for line in config.audit_log_path.read_text().splitlines()]
     decisions = [r for r in rows if not r["decision"].startswith("ENVELOPE_")]
-    assert decisions[0]["frame_hash"] == _snapshot(1).frame_hash
-    assert decisions[0]["after_frame_hash"] == after_hash
-    assert decisions[0]["execution_result"] == "ok"
-    assert decisions[1]["decision"] == "postcondition-failed"
+    first = decisions[0]
+    assert (first["frame_hash"], first["after_frame_hash"]) == (_snapshot(1).frame_hash, after_hash)
+    assert (first["execution_result"], decisions[1]["decision"]) == ("ok", "postcondition-failed")
     assert verify(config.audit_log_path).ok
 
 
@@ -155,10 +156,12 @@ def test_done_and_service_loop_require_verified_postconditions(tmp_path):
     conds = [_pc("text_present", "unmodified"), _pc("frame_changed")]
     done = _submit(service, _envelope(1), Action(ActionKind.DONE, 1), conds)
     assert done["decision"]["kind"] == "postcondition-failed"
+    unch = _submit(
+        service, _envelope(1, at=1001.1), Action(ActionKind.DONE, 1), [_pc("frame_unchanged")]
+    )
+    assert unch["decision"]["postcondition_result"] == "failed:unmet:frame_unchanged"
     assert executor.calls == 0
 
-    # Multi-step loop through the real service: click (step 1) must NOT require
-    # the task postcondition yet; done (step 2) checks it against frame 1.
     obs_frames = iter([_envelope(1, at=1001.2), _envelope(3, True, at=1003.0)])
     actions = iter(
         [Action(ActionKind.CLICK, 1, target_element_id="el-0"), Action(ActionKind.DONE, 3)]

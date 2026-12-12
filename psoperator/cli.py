@@ -424,7 +424,13 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             return EXIT_FAILED
         kind = str(reply["decision"].get("kind") or "")
         approved = kind in ("executed", "dry-run")
-        decision = "approved" if approved else "refused"
+        decision = (
+            "approved"
+            if approved
+            else "outcome_unknown"
+            if kind == "postcondition-unverified"
+            else "refused"
+        )
         print(
             json.dumps(
                 {
@@ -437,6 +443,8 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
                 }
             )
         )
+        if decision == "outcome_unknown":
+            return EXIT_OUTCOME_UNKNOWN
         return 0 if approved else EXIT_FAILED
     print(json.dumps({"error": f"unsupported op {op!r}"}))
     return EXIT_FAILED

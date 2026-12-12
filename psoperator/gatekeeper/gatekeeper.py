@@ -190,7 +190,7 @@ class Gatekeeper:
                 frame=frame,
             )
 
-        # 1b. R-302: refuse unverifiable requests before approval or real input.
+        # 1b. Refuse unverifiable requests before approval or real input.
         if len(postconditions) > MAX_POSTCONDITIONS:
             return self._record(
                 DecisionKind.DENIED,
@@ -301,14 +301,12 @@ class Gatekeeper:
         # 5. terminal actions never touch devices
         if action.kind is ActionKind.DONE:
             unmet: tuple[str, ...] = ()
-            if postconditions:
-                unmet = (
-                    evaluate_postconditions(
-                        postconditions, snapshot, snapshot, baseline_hash=before_frame_hash
-                    )
-                    if snapshot is not None
-                    else ("missing-snapshot",)
+            if postconditions and snapshot is not None:
+                unmet = evaluate_postconditions(
+                    postconditions, None, snapshot, baseline_hash=before_frame_hash
                 )
+            elif postconditions:
+                unmet = ("missing-snapshot",)
             if unmet:
                 detail = ", ".join(unmet)
                 return self._record(
@@ -406,8 +404,7 @@ class Gatekeeper:
         postconditions: Sequence[Postcondition],
         outcome: str,
     ) -> Decision:
-        # R-302: capture fresh evidence after every real execution. A missing
-        # or stale after-frame leaves the outcome unknown; unmet checks fail.
+        # R-302: missing/stale after-frames leave outcome unknown; unmet checks fail.
         def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
             return self._record(
                 DecisionKind.POSTCONDITION_UNVERIFIED,
