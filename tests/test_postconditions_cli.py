@@ -8,11 +8,7 @@ import time
 from PIL import Image
 
 from psoperator import cli
-from psoperator.common.attestation import (
-    AttestationKey,
-    SnapshotSigner,
-    provision_attestation_key,
-)
+from psoperator.common.attestation import AttestationKey, SnapshotSigner
 from psoperator.common.schema import PerceptionSnapshot, UIElementRef
 from psoperator.config import load_config
 from psoperator.gatekeeper.audit import verify
@@ -105,7 +101,8 @@ def test_journey_step_forwards_postconditions(monkeypatch, capsys):
 
 
 def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(tmp_path, monkeypatch):
-    key = provision_attestation_key(tmp_path / "observer.key", "observer-v1")
+    key = AttestationKey("observer-v1", b"s" * 32)
+    monkeypatch.setattr(cli, "load_attestation_key", lambda path: key)
     config = load_config(
         audit_log_path=tmp_path / "audit.jsonl",
         risk_policy_path=tmp_path / "policy.json",
