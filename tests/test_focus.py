@@ -31,6 +31,8 @@ def _obs(**kw) -> FocusObservation:
         executor_integrity=0x2000,
         foreground_root=100,
         focus_root=100,
+        foreground_instance=(4242, 777),
+        foreground_integrity=0x2000,
     )
     return replace(base, **kw)
 
@@ -49,13 +51,43 @@ def test_verify_focus_accepts_matching_window_and_rejects_drift():
         _obs(target_minimized=True),
         _obs(target_instance=None),
         _obs(foreground_root=200),
+        _obs(focus_root=0),
         _obs(focus_root=200),
         _obs(target_integrity=0x3000),
         _obs(target_integrity=None),
         _obs(executor_integrity=None),
+        _obs(foreground_instance=(9999, 777)),
+        _obs(foreground_integrity=0x3000),
+        _obs(foreground_integrity=None),
     ]:
         with pytest.raises(FocusCheckError):
             verify_focus(_type(), bad)
+    verify_focus(_type(), _obs(target_integrity=0x1000))  # lower integrity is allowed
+
+
+def test_scroll_drag_and_conflicting_window_handle_are_guarded():
+    guard = FocusGuard(_Probe(_obs()), default_hwnd=100)
+    guard(Action(ActionKind.SCROLL, 1, x=5, y=5, amount=-3, window_handle=100))
+    guard._probe.obs = _obs(foreground_root=200)
+    for action in (
+        Action(ActionKind.SCROLL, 1, x=5, y=5, amount=-3),
+        Action(ActionKind.DRAG, 1, x=5, y=5, to_x=10, to_y=10),
+    ):
+        with pytest.raises(FocusCheckError):
+            guard(action)
+    guard._probe.obs = _obs()
+    with pytest.raises(FocusCheckError):
+        guard(Action(ActionKind.CLICK, 1, x=5, y=5, window_handle=200))
+
+
+def test_failed_first_probe_does_not_poison_instance_pin():
+    guard = FocusGuard(_Probe(_obs(foreground_root=200)), default_hwnd=100)
+    with pytest.raises(FocusCheckError):
+        guard(Action(ActionKind.CLICK, 1, x=5, y=5))
+    assert guard._expected_instance is None
+    guard._probe.obs = _obs()
+    guard(Action(ActionKind.CLICK, 1, x=5, y=5))
+    assert guard._expected_instance == (4242, 777)
 
 
 def test_verify_focus_requires_bound_window_and_matching_instance_pin():
@@ -113,14 +145,19 @@ def test_executor_service_checks_focus_before_real_input():
         body = {"action": action.to_dict(), "issued_at": time.time(), "nonce": nonce}
         return service.handle({"body": body, "signature": sign_payload(secret, body)})
 
-    real.focus = None
+    unguarded = ExecutorService(real, secret)
+    body = {"action": _type().to_dict(), "issued_at": time.time(), "nonce": "n0"}
+    assert not unguarded.handle({"body": body, "signature": sign_payload(secret, body)})["ok"]
+    dev = ExecutorService(real, secret, allow_unverified_focus=True)
+    assert dev.handle({"body": body, "signature": sign_payload(secret, body)})["ok"]
+
     real_ok = call("n1", _type())
-    assert real_ok["ok"] and real.calls == 1
+    assert real_ok["ok"] and real.calls == 2
 
     guard._probe.obs = _obs(foreground_root=200)
     refused = call("n2", _type())
     assert refused["ok"] is False and "foreground window" in refused["error"]
-    assert real.calls == 1  # refused before touching the input device
+    assert real.calls == 2  # refused before touching the input device
 
     # Dry-run stays usable without a live display or focus probe.
     from psoperator.gatekeeper.executor import DryRunExecutor
