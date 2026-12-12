@@ -14,17 +14,45 @@ import pytest
 from psoperator.perception.webview_uia import WebView2Uia, WebView2UiaError
 
 
+class _FakeValuePattern:
+    def __init__(self, owner):
+        self.owner = owner
+
+    @property
+    def CurrentValue(self):
+        return self.owner._value
+
+    def SetValue(self, text):
+        self.owner.calls.append(("SetValue", text))
+        if self.owner._raise_com:
+            raise RuntimeError("COM SetValue failed")
+        if not self.owner._ignore_set:
+            self.owner._value = text
+
+
+class _FakeInvokePattern:
+    def __init__(self, owner):
+        self.owner = owner
+
+    def Invoke(self):
+        self.owner.calls.append(("Invoke",))
+        if self.owner._raise_com:
+            raise RuntimeError("COM Invoke failed")
+
+
 class _FakeWrapper:
     def __init__(
         self, control_type, automation_id="", name="", value="", enabled=True, children=()
     ):
         self.element_info = SimpleNamespace(
-            control_type=control_type, automation_id=automation_id, name=name
+            control_type=control_type, automation_id=automation_id, name=name, element=object()
         )
         self._rect = SimpleNamespace(left=10, top=20, right=110, bottom=50)
         self._enabled = enabled
         self._value = value
         self._children = list(children)
+        self._ignore_set = False
+        self._raise_com = False
         self.calls = []
 
     def rectangle(self):
@@ -33,20 +61,14 @@ class _FakeWrapper:
     def is_enabled(self):
         return self._enabled
 
-    def get_value(self):
-        if self.element_info.control_type != "Edit":
-            raise AttributeError("no value pattern")
-        return self._value
+    def children(self):
+        return list(self._children)
 
-    def set_text(self, text):
-        self.calls.append(("set_text", text))
-        self._value = text
 
-    def invoke(self):
-        self.calls.append(("invoke",))
-
-    def descendants(self):
-        return self._children
+def _fake_pattern(wrapper, name):
+    if wrapper.element_info.control_type != ("Edit" if name == "Value" else "Button"):
+        raise WebView2UiaError("pattern unsupported")
+    return _FakeValuePattern(wrapper) if name == "Value" else _FakeInvokePattern(wrapper)
 
 
 def _fixture():
@@ -60,6 +82,7 @@ def _fixture():
         root_factory=lambda hwnd: _FakeWrapper("Window", children=state["children"]),
         foreground_hwnd=lambda: state["fg"],
         process_of_fn=lambda hwnd: state["instance"],
+        pattern_getter=_fake_pattern,
     )
     return adapter, state, case_edit, root_edit, go_btn
 
@@ -97,6 +120,7 @@ def test_subtree_node_budget_fails_closed():
         0x100,
         root_factory=lambda h: adapter._root(),
         process_of_fn=lambda h: (4242, 77, "app.exe"),
+        pattern_getter=_fake_pattern,
         max_nodes=2,
     )
     with pytest.raises(WebView2UiaError, match="exceeds 2 nodes"):
@@ -129,18 +153,36 @@ def test_fill_and_click_require_foreground_before_acting():
     assert case_edit.calls == [] and go_btn.calls == []
 
 
+def test_focus_loss_during_control_resolution_blocks_the_com_write():
+    adapter, state, case_edit, _, _ = _fixture()
+    fg_reads = iter([0x100, 0x999])
+    adapter._foreground_hwnd = lambda: next(fg_reads, 0x999)
+    with pytest.raises(WebView2UiaError, match="not the foreground window"):
+        adapter.fill("list", "secret text")
+    assert case_edit.calls == []
+
+
 def test_fill_sets_value_verifies_readback_and_returns_hash():
     adapter, _, case_edit, _, go_btn = _fixture()
     digest = adapter.fill("list", "G2600600 MER-DC-004505-26")
     assert digest == hashlib.sha256(b"G2600600 MER-DC-004505-26").hexdigest()
-    assert case_edit.calls == [("set_text", "G2600600 MER-DC-004505-26")]
+    assert case_edit.calls == [("SetValue", "G2600600 MER-DC-004505-26")]
     adapter.click("go")
-    assert go_btn.calls == [("invoke",)]
+    assert go_btn.calls == [("Invoke",)]
+
+
+@pytest.mark.parametrize("method, args", [("fill", ("list", "x")), ("click", ("go",))])
+def test_com_pattern_failures_propagate_as_webview_errors(method, args):
+    adapter, state, case_edit, _, go_btn = _fixture()
+    state["children"][0 if method == "fill" else 2]._raise_com = True
+    with pytest.raises(WebView2UiaError, match="InvokePattern|ValuePattern"):
+        getattr(adapter, method)(*args)
+    assert case_edit.calls == [] or go_btn.calls == []
 
 
 def test_fill_fails_if_readback_does_not_match():
     adapter, _, case_edit, _, _ = _fixture()
-    case_edit.set_text = lambda text: case_edit.calls.append(("noop", text))
+    case_edit._ignore_set = True
     with pytest.raises(WebView2UiaError, match="read-back mismatch"):
         adapter.fill("list", "new value")
 

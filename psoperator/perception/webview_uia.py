@@ -56,24 +56,53 @@ def _default_root(hwnd: int) -> Any:
     return Desktop(backend="uia").window(handle=hwnd)
 
 
-def _optional_value(wrapper: Any) -> str | None:
+def _pattern(wrapper: Any, name: str) -> Any:
     try:
-        value = wrapper.get_value()
-    except (AttributeError, ValueError):
-        return None
-    return value if isinstance(value, str) else None
+        from pywinauto import uia_defines
+    except ImportError as e:  # pragma: no cover
+        raise RuntimeError("pywinauto not installed") from e
+    try:
+        return uia_defines.get_elem_interface(wrapper.element_info.element, name)
+    except Exception as exc:
+        raise WebView2UiaError(f"control does not support UIA {name}Pattern") from exc
 
 
-def _control_of(wrapper: Any) -> UiaControl:
+def _subtree(root: Any, max_nodes: int) -> list[Any]:
+    """Bounded depth-first walk: never materializes more than max_nodes + 1."""
+    out: list[Any] = []
+    stack: list[tuple[Any, int]] = [(root, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if node is not root:
+            out.append(node)
+            if len(out) > max_nodes:
+                raise WebView2UiaError(f"UIA subtree exceeds {max_nodes} nodes")
+        if depth < 64:
+            try:
+                children = list(node.children())
+            except Exception:
+                children = []
+            for child in reversed(children):
+                stack.append((child, depth + 1))
+    return out
+
+
+def _control_of(wrapper: Any, pattern_getter: Callable[[Any, str], Any]) -> UiaControl:
     info = wrapper.element_info
     r = wrapper.rectangle()
+    value: str | None = None
+    try:
+        raw = pattern_getter(wrapper, "Value").CurrentValue
+        value = raw if isinstance(raw, str) else None
+    except WebView2UiaError:
+        value = None
     return UiaControl(
         control_type=str(info.control_type or ""),
         name=str(info.name or ""),
         automation_id=str(info.automation_id or ""),
         rect=(int(r.left), int(r.top), int(r.right), int(r.bottom)),
         enabled=bool(wrapper.is_enabled()),
-        value=_optional_value(wrapper),
+        value=value,
     )
 
 
@@ -87,6 +116,7 @@ class WebView2Uia:
         root_factory: Callable[[int], Any] = _default_root,
         foreground_hwnd: Callable[[], int] = _foreground_hwnd,
         process_of_fn: Callable[[int], tuple[int, int, str]] = process_of,
+        pattern_getter: Callable[[Any, str], Any] = _pattern,
         max_nodes: int = MAX_WEBVIEW_NODES,
     ) -> None:
         if type(main_hwnd) is not int or main_hwnd <= 0:
@@ -97,6 +127,7 @@ class WebView2Uia:
         self._root_factory = root_factory
         self._foreground_hwnd = foreground_hwnd
         self._process_of = process_of_fn
+        self._pattern_getter = pattern_getter
         self._max_nodes = max_nodes
         self._instance = self._process_of(main_hwnd)
 
@@ -112,15 +143,8 @@ class WebView2Uia:
     def _matches(
         self, *, automation_id: str | None = None, control_type: str | None = None
     ) -> list[Any]:
-        root = self._root()
-        try:
-            descendants = list(root.descendants())
-        except Exception as exc:
-            raise WebView2UiaError("UIA subtree could not be read") from exc
-        if len(descendants) > self._max_nodes:
-            raise WebView2UiaError(f"UIA subtree exceeds {self._max_nodes} nodes")
         out: list[Any] = []
-        for w in descendants:
+        for w in _subtree(self._root(), self._max_nodes):
             info = w.element_info
             if automation_id is not None and str(info.automation_id or "") != automation_id:
                 continue
@@ -133,7 +157,7 @@ class WebView2Uia:
         self, *, automation_id: str | None = None, control_type: str | None = None
     ) -> list[UiaControl]:
         return [
-            _control_of(w)
+            _control_of(w, self._pattern_getter)
             for w in self._matches(automation_id=automation_id, control_type=control_type)
         ]
 
@@ -151,7 +175,13 @@ class WebView2Uia:
             raise WebView2UiaError(f"control {automation_id!r} is disabled")
         return wrapper
 
-    def _require_foreground(self) -> None:
+    def _verify_ready(self) -> None:
+        try:
+            current = self._process_of(self._main_hwnd)
+        except Exception as exc:
+            raise WebView2UiaError("bound window is gone") from exc
+        if current != self._instance:
+            raise WebView2UiaError("bound window belongs to a different process instance")
         try:
             foreground = self._foreground_hwnd()
         except Exception as exc:
@@ -161,8 +191,11 @@ class WebView2Uia:
 
     def read_value(self, automation_id: str) -> str:
         wrapper = self._unique_enabled(automation_id, "Edit")
-        value = _optional_value(wrapper)
-        if value is None:
+        try:
+            value = self._pattern_getter(wrapper, "Value").CurrentValue
+        except WebView2UiaError:
+            value = None
+        if not isinstance(value, str):
             raise WebView2UiaError(f"control {automation_id!r} exposes no string value")
         return value
 
@@ -171,21 +204,29 @@ class WebView2Uia:
         SHA-256 of ``text`` so receipts need not record the typed content."""
         if type(text) is not str or len(text) > MAX_FILL_CHARS:
             raise WebView2UiaError("text must be a string of at most 10,000 characters")
-        self._require_foreground()
+        self._verify_ready()
         wrapper = self._unique_enabled(automation_id, "Edit")
+        value_pattern = self._pattern_getter(wrapper, "Value")
+        # Re-check immediately before the COM write: subtree resolution can
+        # yield long enough for a notification or HWND reuse to intervene.
+        self._verify_ready()
         try:
-            wrapper.set_text(text)
+            value_pattern.SetValue(text)
         except Exception as exc:
-            raise WebView2UiaError(f"UIA set_text failed on {automation_id!r}") from exc
+            raise WebView2UiaError(
+                f"UIA ValuePattern.SetValue failed on {automation_id!r}"
+            ) from exc
         if self.read_value(automation_id) != text:
             raise WebView2UiaError(f"post-fill read-back mismatch on {automation_id!r}")
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def click(self, automation_id: str) -> None:
         """Invoke a Button via UIA InvokePattern after a foreground check."""
-        self._require_foreground()
+        self._verify_ready()
         wrapper = self._unique_enabled(automation_id, "Button")
+        invoke_pattern = self._pattern_getter(wrapper, "Invoke")
+        self._verify_ready()
         try:
-            wrapper.invoke()
+            invoke_pattern.Invoke()
         except Exception as exc:
-            raise WebView2UiaError(f"UIA invoke failed on {automation_id!r}") from exc
+            raise WebView2UiaError(f"UIA InvokePattern.Invoke failed on {automation_id!r}") from exc
