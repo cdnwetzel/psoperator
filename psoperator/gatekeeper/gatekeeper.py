@@ -21,7 +21,7 @@ from __future__ import annotations
 import hashlib
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
@@ -59,6 +59,11 @@ from psoperator.gatekeeper.risk import (
 from psoperator.perception.capture import Frame
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.runtime.postconditions import (
+    MAX_POSTCONDITIONS,
+    Postcondition,
+    evaluate_postconditions,
+)
 
 
 class DecisionKind(str, Enum):
@@ -69,6 +74,8 @@ class DecisionKind(str, Enum):
     KILL_SWITCHED = "kill-switched"
     DENIED = "denied"
     EXECUTION_FAILED = "execution-failed"
+    POSTCONDITION_FAILED = "postcondition-failed"
+    POSTCONDITION_UNVERIFIED = "postcondition-unverified"
     DONE = "done"
     FAILED = "failed"
 
@@ -191,6 +198,29 @@ def _service_contract_refusal(
     return None
 
 
+_TEXT_FREE_POSTCONDITION_CODES = frozenset(
+    {
+        "",
+        "passed",
+        "skipped:dry-run",
+        "failed:observation-error",
+        "failed:missing-snapshot",
+        "failed:stale-after-frame",
+    }
+)
+
+
+def _text_free_postcondition_result(result: str) -> str:
+    """Drop caller-supplied condition values (``failed:unmet:<kind>:<value>``)."""
+    if type(result) is not str:
+        return "<invalid>"
+    if result in _TEXT_FREE_POSTCONDITION_CODES:
+        return result
+    if result.startswith("failed:unmet:"):
+        return "failed:unmet"
+    return "failed"
+
+
 @dataclass(frozen=True)
 class Decision:
     kind: DecisionKind
@@ -199,6 +229,8 @@ class Decision:
     approver: str
     reason: str
     outcome: str = ""
+    after_frame_hash: str | None = None
+    postcondition_result: str = ""
 
     @property
     def approved(self) -> bool:
@@ -225,6 +257,7 @@ class Gatekeeper:
         bound_recipient: Callable[[int], tuple] | None = None,
         observation_max_age_s: float = 1.0,
         clock: Callable[[], float] = time.monotonic,
+        post_observer: Callable[[], PerceptionSnapshot] | None = None,
     ) -> None:
         # With bound_input_only, input reaches the device only through
         # request_bound_key: request_action refuses every unbound input.
@@ -248,6 +281,7 @@ class Gatekeeper:
         self._freshness = freshness
         self._approval = approval_backend or CLIApproval()
         self._executor = executor or DryRunExecutor()
+        self._post_observer = post_observer
         self._audit = AuditLog(config.audit_log_path)
         self._policy = load_policy(config.risk_policy_path)
 
@@ -406,6 +440,8 @@ class Gatekeeper:
         snapshot: PerceptionSnapshot | None = None,
         *,
         require_bound_input: bool = False,
+        postconditions: Sequence[Postcondition] = (),
+        before_frame_hash: str | None = None,
     ) -> Decision:
         # The action is read once into a private copy: the kind checked here
         # is the kind the pipeline checks and executes. Anything else is
@@ -453,7 +489,13 @@ class Gatekeeper:
                 audit_reason=Code.UNBOUND_INPUT.value,
             )
         return self._decide(
-            action, frame, context, snapshot, require_bound_input=require_bound_input
+            action,
+            frame,
+            context,
+            snapshot,
+            require_bound_input=require_bound_input,
+            postconditions=postconditions,
+            before_frame_hash=before_frame_hash,
         )
 
     def _decide(
@@ -464,6 +506,8 @@ class Gatekeeper:
         snapshot: PerceptionSnapshot | None = None,
         *,
         require_bound_input: bool = False,
+        postconditions: Sequence[Postcondition] = (),
+        before_frame_hash: str | None = None,
         binding: dict | None = None,
         pre_execute: Callable[[], str | None] | None = None,
         pre_send: Callable[[], str | None] | None = None,
@@ -481,6 +525,26 @@ class Gatekeeper:
                 None,
                 approver="gatekeeper",
                 reason="kill switch engaged",
+                frame=frame,
+            )
+
+        # 1b. Refuse unverifiable requests before approval or real input.
+        if len(postconditions) > MAX_POSTCONDITIONS:
+            return record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                approver="gatekeeper",
+                reason=f"at most {MAX_POSTCONDITIONS} postconditions allowed",
+                frame=frame,
+            )
+        if postconditions and self._executor.name != "dry-run" and self._post_observer is None:
+            return record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                approver="gatekeeper",
+                reason="postconditions require a configured post-action observer",
                 frame=frame,
             )
 
@@ -574,7 +638,33 @@ class Gatekeeper:
 
         # 5. terminal actions never touch devices
         if action.kind is ActionKind.DONE:
-            return record(DecisionKind.DONE, action, risk, "auto:terminal", "task complete", frame)
+            unmet: tuple[str, ...] = ()
+            if postconditions and snapshot is not None:
+                unmet = evaluate_postconditions(
+                    postconditions, None, snapshot, baseline_hash=before_frame_hash
+                )
+            elif postconditions:
+                unmet = ("missing-snapshot",)
+            if unmet:
+                detail = ", ".join(unmet)
+                return record(
+                    DecisionKind.POSTCONDITION_FAILED,
+                    action,
+                    risk,
+                    approver="auto:terminal",
+                    reason=f"done postconditions unmet: {detail}",
+                    frame=frame,
+                    postcondition_result=f"failed:unmet:{detail}",
+                )
+            return record(
+                DecisionKind.DONE,
+                action,
+                risk,
+                approver="auto:terminal",
+                reason="task complete",
+                frame=frame,
+                postcondition_result="passed" if postconditions else "",
+            )
         if action.kind is ActionKind.FAIL:
             return record(
                 DecisionKind.FAILED,
@@ -697,7 +787,82 @@ class Gatekeeper:
                 outcome=outcome,
                 audit_reason=incident,
             )
-        return record(kind, action, risk, approver, "ok", frame, outcome=outcome)
+        if not postconditions or kind is DecisionKind.DRY_RUN or self._post_observer is None:
+            return record(
+                kind,
+                action,
+                risk,
+                approver,
+                "ok",
+                frame,
+                outcome=outcome,
+                postcondition_result="skipped:dry-run" if postconditions else "",
+            )
+        return self._verify_postconditions(
+            action, risk, approver, frame, snapshot, postconditions, outcome
+        )
+
+    def _verify_postconditions(
+        self,
+        action: Action,
+        risk: RiskAssessment,
+        approver: str,
+        frame: Frame,
+        snapshot: PerceptionSnapshot | None,
+        postconditions: Sequence[Postcondition],
+        outcome: str,
+    ) -> Decision:
+        # R-302: missing/stale after-frames leave outcome unknown; unmet checks fail.
+        def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
+            return self._record(
+                DecisionKind.POSTCONDITION_UNVERIFIED,
+                action,
+                risk,
+                approver,
+                reason,
+                frame,
+                outcome=outcome,
+                after_frame_hash=after_hash,
+                postcondition_result=f"failed:{code}",
+            )
+
+        assert self._post_observer is not None
+        try:
+            after = self._post_observer()
+        except Exception as exc:
+            return unverified(
+                "observation-error", f"post-action observation failed: {type(exc).__name__}: {exc}"
+            )
+        if snapshot is None or after.frame_id <= frame.frame_id:
+            code = "missing-snapshot" if snapshot is None else "stale-after-frame"
+            return unverified(
+                code, f"cannot verify postconditions on frame {after.frame_id}", after.frame_hash
+            )
+        unmet = evaluate_postconditions(postconditions, snapshot, after)
+        if unmet:
+            detail = ", ".join(unmet)
+            return self._record(
+                DecisionKind.POSTCONDITION_FAILED,
+                action,
+                risk,
+                approver,
+                f"postconditions unmet: {detail}",
+                frame,
+                outcome=outcome,
+                after_frame_hash=after.frame_hash,
+                postcondition_result=f"failed:unmet:{detail}",
+            )
+        return self._record(
+            DecisionKind.EXECUTED,
+            action,
+            risk,
+            approver,
+            "ok",
+            frame,
+            outcome=outcome,
+            after_frame_hash=after.frame_hash,
+            postcondition_result="passed" if postconditions else "",
+        )
 
     # --------------------------------------------------------------- internals
     def _record(
@@ -709,14 +874,18 @@ class Gatekeeper:
         reason: str,
         frame: Frame,
         outcome: str = "",
+        *,
         binding: dict | None = None,
         audit_reason: str | None = None,
         placeholder: str | None = None,
+        after_frame_hash: str | None = None,
+        postcondition_result: str = "",
     ) -> Decision:
         d = Decision(
-            kind=kind, action=action, risk=risk, approver=approver, reason=reason, outcome=outcome
+            kind, action, risk, approver, reason, outcome, after_frame_hash, postcondition_result
         )
-        if binding is None and placeholder is None and not self._bound_input_only:
+        text_free = binding is not None or placeholder is not None or self._bound_input_only
+        if not text_free:
             entry = action.to_dict()
             audited = reason
             frame_id = action.frame_id
@@ -751,6 +920,17 @@ class Gatekeeper:
             tier=int(risk.tier) if risk else -1,
             decision=kind.value,
             approver=approver,
-            reason=audited,
+            reason=audited if text_free else reason,
+            after_frame_hash=(
+                _guarded(lambda: audited_hash(after_frame_hash))
+                if text_free and after_frame_hash is not None
+                else after_frame_hash
+            ),
+            postcondition_result=(
+                _text_free_postcondition_result(postcondition_result)
+                if text_free
+                else postcondition_result
+            ),
+            execution_result="" if text_free else outcome,
         )
         return d

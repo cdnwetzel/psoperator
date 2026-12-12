@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+from psoperator.common.schema import PerceptionSnapshot, UIElementRef
 from psoperator.config import load_config
 from psoperator.gatekeeper import gatekeeper as gatekeeper_module
 from psoperator.gatekeeper.audit import verify
@@ -51,6 +52,7 @@ from psoperator.perception.capture import Frame
 from psoperator.perception.win32_fields import Win32Field, WindowNode
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.runtime.postconditions import Postcondition
 
 APP = (4242, 7)  # (pid, process start time)
 MAIN, SCROLLER, PANEL, EDIT, OTHER = 0x10, 0x20, 0x25, 0x30, 0x40
@@ -1274,6 +1276,66 @@ def test_the_sentinel_check_can_fail(tmp_path, monkeypatch, name):
     gk, config = _sentinel_gatekeeper(tmp_path, monkeypatch, settings, tier, bound_only=False)
     ask(gk)
     assert SENTINEL in config.audit_log_path.read_text(encoding="utf-8")
+
+
+class _SentinelOutcomeExecutor(_Recorder):
+    def execute(self, action):
+        super().execute(action)
+        return SENTINEL
+
+
+def _after_snapshot_with_sentinel() -> PerceptionSnapshot:
+    frame = _frame(2)
+    return PerceptionSnapshot(
+        frame_id=2,
+        captured_at=2000.0,
+        frame_hash=frame.sha256,
+        screen_size=frame.image.size,
+        elements=(
+            UIElementRef(
+                element_id="el-1", frame_id=2, label=SENTINEL, bbox=(1, 1, 5, 5), source="a11y"
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize("bound_only", [True, False], ids=["bound-only", "ordinary"])
+def test_r302_executor_outcome_and_postcondition_values_are_text_free_under_bound_only(
+    tmp_path, bound_only
+):
+    gk, config, _ = _gatekeeper(
+        tmp_path,
+        bound_input_only=bound_only,
+        executor=_SentinelOutcomeExecutor(),
+        post_observer=_after_snapshot_with_sentinel,
+    )
+    bound = gk.request_bound_key(_req(), _frame())
+    assert bound.kind is DecisionKind.EXECUTED and bound.outcome == SENTINEL
+    before = PerceptionSnapshot(
+        frame_id=1,
+        captured_at=1000.0,
+        frame_hash=_frame().sha256,
+        screen_size=_frame().image.size,
+    )
+    wait = gk.request_action(
+        Action(ActionKind.WAIT, 1, seconds=0.01),
+        _frame(),
+        snapshot=before,
+        postconditions=(Postcondition(kind="text_absent", value=SENTINEL),),
+    )
+    assert wait.kind is DecisionKind.POSTCONDITION_FAILED and SENTINEL in wait.postcondition_result
+    raw = config.audit_log_path.read_text(encoding="utf-8")
+    bound_entry, wait_entry = _audit(config)
+    assert "execution_result" not in bound_entry
+    if bound_only:
+        assert SENTINEL not in raw
+        assert wait_entry["postcondition_result"] == "failed:unmet"
+        assert wait_entry["after_frame_hash"] == _frame(2).sha256
+    else:
+        assert SENTINEL in raw
+        assert wait_entry["execution_result"] == SENTINEL
+        assert SENTINEL in wait_entry["postcondition_result"]
+    assert verify(config.audit_log_path).ok
 
 
 def test_a_rejected_action_is_recorded_by_a_placeholder_and_not_read_again(tmp_path):
