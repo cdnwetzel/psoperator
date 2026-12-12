@@ -1,7 +1,14 @@
 # Service-mode agent loop (R-306 proposal)
 
-**Status:** proposed, not started. Recorded 2026-10-27, when the first deployment
-of the three services showed that nothing could use them for a real task.
+**Status:** Stage 1 + `ServiceLoop` core implemented (2026-12-11, branch
+`feat/r306-service-loop`): `psoperator/runtime/service_loop.py` drives observer →
+planner (with history) → gatekeeper over IPC, stops on any non-executed outcome,
+never resubmits, and returns exit `3` on a lost/malformed reply after send.
+Still open: the `psoperator run` CLI subcommand (protected `cli.py`), PR #6
+risk-tier fix (protected `gatekeeper/`), R-301 executor focus verification, and
+switching dx's `launch_gui_task` over after R-205 account isolation.
+Originally recorded 2026-10-27, when the first deployment of the three services
+showed that nothing could use them for a real task.
 
 ## The finding
 
