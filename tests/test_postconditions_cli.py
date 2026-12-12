@@ -103,6 +103,7 @@ def test_journey_step_forwards_postconditions(monkeypatch, capsys):
 def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(tmp_path, monkeypatch):
     key = AttestationKey("observer-v1", b"s" * 32)
     monkeypatch.setattr(cli, "load_attestation_key", lambda path: key)
+    monkeypatch.setattr(cli, "load_or_create_secret", lambda path: b"s" * 32)
     config = load_config(
         audit_log_path=tmp_path / "audit.jsonl",
         risk_policy_path=tmp_path / "policy.json",
