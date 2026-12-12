@@ -44,6 +44,7 @@ def evaluate_postconditions(
     baseline_hash: str | None = None,
 ) -> tuple[str, ...]:
     """Return unmet conditions in order; empty means passed. Missing baseline fails delta checks."""
+    if len(conditions) > MAX_POSTCONDITIONS:
         raise ValueError(f"at most {MAX_POSTCONDITIONS} postconditions per action")
     labels = tuple(e.label.casefold() for e in after.elements)
     element_ids = frozenset(e.element_id for e in after.elements)
