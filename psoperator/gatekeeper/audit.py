@@ -56,6 +56,8 @@ class AuditLog:
         decision: str,
         approver: str,
         reason: str,
+        after_frame_hash: str | None = None,
+        postcondition_result: str = "",
     ) -> dict:
         entry: dict[str, Any] = {
             "seq": self._seq(),
@@ -69,6 +71,10 @@ class AuditLog:
             "approver": approver,
             "reason": reason,
         }
+        if after_frame_hash is not None:
+            entry["after_frame_hash"] = after_frame_hash
+        if postcondition_result:
+            entry["postcondition_result"] = postcondition_result
         entry["hash"] = _entry_hash(entry)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True) + "\n")
