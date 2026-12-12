@@ -49,6 +49,7 @@ class Action:
     kind: ActionKind
     frame_id: int
     target_element_id: str | None = None
+    window_handle: int | None = None  # R-301: intended top-level window (HWND)
     x: int | None = None
     y: int | None = None
     to_x: int | None = None
@@ -67,6 +68,7 @@ class Action:
         d: dict = {"action": self.kind.value, "frame_id": self.frame_id}
         for k in (
             "target_element_id",
+            "window_handle",
             "x",
             "y",
             "to_x",
@@ -95,6 +97,7 @@ _ALLOWED_FIELDS = {
     "action",
     "frame_id",
     "target_element_id",
+    "window_handle",
     "x",
     "y",
     "to_x",
@@ -123,6 +126,7 @@ def _from_mapping(m: dict) -> Action:
         keys = (keys,)
     kwargs = {
         "target_element_id": m.get("target_element_id"),
+        "window_handle": m.get("window_handle"),
         "x": m.get("x"),
         "y": m.get("y"),
         "to_x": m.get("to_x"),
@@ -142,6 +146,8 @@ def _validate(a: Action) -> None:
         raise ActionParseError("frame_id must be an integer")
     if a.target_element_id is not None and not (1 <= len(a.target_element_id) <= 128):
         raise ActionParseError("target_element_id must contain 1..128 characters")
+    if a.window_handle is not None and (type(a.window_handle) is not int or a.window_handle <= 0):
+        raise ActionParseError("window_handle must be a positive integer")
     if len(a.keys) > 4:
         raise ActionParseError("hotkey cannot contain more than four keys")
     if a.text is not None and len(a.text) > 10_000:
