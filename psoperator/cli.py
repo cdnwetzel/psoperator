@@ -51,6 +51,17 @@ def _parser() -> argparse.ArgumentParser:
 
     executor = commands.add_parser("executor", help="run the authenticated executor service")
     executor.add_argument("--backend", choices=("dryrun", "pynput", "ch9329"))
+    executor.add_argument(
+        "--focus-hwnd",
+        type=int,
+        default=None,
+        help="intended top-level window for R-301 focus checks",
+    )
+    executor.add_argument(
+        "--allow-unverified-focus",
+        action="store_true",
+        help="explicitly allow real input without an R-301 focus guard (dev only)",
+    )
 
     observer = commands.add_parser("observer", help="run independent capture and perception")
     observer.add_argument("--backend", choices=("mss", "uvc"))
@@ -111,16 +122,44 @@ def _kill_switch_path(config: PSOperatorConfig) -> Path | None:
     return None
 
 
-def _run_executor(config: PSOperatorConfig, backend: str | None) -> int:
+def _run_executor(
+    config: PSOperatorConfig,
+    backend: str | None,
+    focus_hwnd: int | None = None,
+    allow_unverified_focus: bool = False,
+) -> int:
     secret = load_or_create_secret(config.ipc_secret_path)
     selected = backend or config.executor_backend
+    focus_guard = None
+    if selected != "dryrun":
+        if focus_hwnd is not None:
+            if focus_hwnd <= 0:
+                print("--focus-hwnd must be a positive integer", file=sys.stderr)
+                return 2
+            from psoperator.perception.focus import FocusGuard, Win32FocusProbe
+
+            focus_guard = FocusGuard(Win32FocusProbe(), default_hwnd=focus_hwnd)
+        elif not allow_unverified_focus:
+            print(
+                "real input requires --focus-hwnd for R-301 focus verification "
+                "(or pass --allow-unverified-focus explicitly for dev)",
+                file=sys.stderr,
+            )
+            return 2
     executor = build_executor(
         selected,
         port=config.ch9329_port,
         baudrate=config.ch9329_baudrate,
     )
     print(f"executor listening on {config.executor_host}:{config.executor_port} ({executor.name})")
-    serve_executor(config.executor_host, config.executor_port, executor, secret)
+    serve_executor(
+        config.executor_host,
+        config.executor_port,
+        executor,
+        secret,
+        focus_guard,
+        allow_unverified_focus,
+    )
     return 0
 
 
@@ -496,7 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if result.ok else 1
     if args.command == "executor":
-        return _run_executor(config, args.backend)
+        return _run_executor(config, args.backend, args.focus_hwnd, args.allow_unverified_focus)
     if args.command == "observer":
         return _run_observer(config, args.backend)
     if args.command == "observer-health":

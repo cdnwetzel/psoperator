@@ -170,3 +170,51 @@ def test_executor_service_checks_focus_before_real_input():
         "nonce": "n3",
     }
     assert dry.handle({"body": body, "signature": sign_payload(secret, body)})["ok"]
+
+
+def test_executor_cli_requires_focus_before_opening_backend(tmp_path, monkeypatch, capsys):
+    from psoperator import cli
+
+    monkeypatch.setenv("PSOPERATOR_IPC_SECRET_PATH", str(tmp_path / "ipc.secret"))
+
+    def _no_build(*a, **k):
+        raise AssertionError("build_executor must not run before CLI focus validation")
+
+    monkeypatch.setattr(cli, "build_executor", _no_build)
+    assert cli.main(["executor", "--backend", "pynput"]) == 2
+    assert cli.main(["executor", "--backend", "ch9329", "--focus-hwnd", "0"]) == 2
+    assert "requires --focus-hwnd" in capsys.readouterr().err
+
+
+def test_token_integrity_reads_last_sid_subauthority(monkeypatch):
+    import ctypes
+
+    from psoperator.perception import focus
+
+    rid_ptr = ctypes.pointer(ctypes.c_uint32(0x3000))
+
+    class _Fn:
+        def __init__(self, name):
+            self.name = name
+            self.restype = None
+            self.argtypes = None
+
+        def __call__(self, *args):
+            if self.name == "OpenProcessToken":
+                return 1
+            if self.name == "GetTokenInformation":
+                ctypes.cast(args[2], ctypes.POINTER(ctypes.c_void_p))[0] = 0x1000
+                return 1
+            if self.name == "GetSidSubAuthorityCount":
+                return ctypes.pointer(ctypes.c_ubyte(2))
+            if self.name == "GetSidSubAuthority":
+                assert args[1] == 1  # count - 1
+                return rid_ptr
+            return 1
+
+    class _Dll:
+        def __getattr__(self, name):
+            return _Fn(name)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, **kw: _Dll(), raising=False)
+    assert focus._token_integrity(123) == 0x3000
