@@ -128,7 +128,6 @@ def _run_executor(
     focus_hwnd: int | None = None,
     allow_unverified_focus: bool = False,
 ) -> int:
-    secret = load_or_create_secret(config.ipc_secret_path)
     selected = backend or config.executor_backend
     focus_guard = None
     if selected != "dryrun":
@@ -146,6 +145,7 @@ def _run_executor(
                 file=sys.stderr,
             )
             return 2
+    secret = load_or_create_secret(config.ipc_secret_path)
     executor = build_executor(
         selected,
         port=config.ch9329_port,
