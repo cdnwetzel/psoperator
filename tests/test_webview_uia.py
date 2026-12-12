@@ -61,8 +61,8 @@ class _FakeWrapper:
     def is_enabled(self):
         return self._enabled
 
-    def children(self):
-        return list(self._children)
+    def iter_children(self):
+        return iter(self._children)
 
 
 def _fake_pattern(wrapper, name):
@@ -134,7 +134,7 @@ def test_subtree_fails_closed_on_child_error_and_depth_cap(mode, expected):
     _, _, case_edit, _, _ = _fixture()
 
     class _Broken(_FakeWrapper):
-        def children(self):
+        def iter_children(self):
             raise RuntimeError("COM tree walk failed")
 
     node = _Broken("Window")

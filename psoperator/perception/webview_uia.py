@@ -80,7 +80,7 @@ def _subtree(root: Any, max_nodes: int) -> list[Any]:
             if len(out) > max_nodes:
                 raise WebView2UiaError(f"UIA subtree exceeds {max_nodes} nodes")
         try:
-            children = list(islice(node.children(), max_nodes + 1))
+            children = list(islice(node.iter_children(), max_nodes + 1))
         except Exception as exc:
             raise WebView2UiaError("UIA child enumeration failed") from exc
         for child in reversed(children):
