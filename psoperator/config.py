@@ -58,7 +58,9 @@ class PSOperatorConfig(BaseSettings):
         "(llama.cpp / vLLM serving e.g. UI-TARS-1.5-7B GGUF or Holo3.1-4B).",
     )
     model_name: str = Field(default="ui-tars-1.5-7b", description="Model id sent in the request.")
-    model_timeout_s: float = Field(default=60.0, description="Per-request timeout.")
+    model_timeout_s: float = Field(
+        default=60.0, gt=0, le=600, description="Per-request timeout (1..600 seconds, finite)."
+    )
     model_api_key: str = Field(
         default="not-needed",
         description="Local servers ignore this; kept only for client compatibility.",

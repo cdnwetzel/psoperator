@@ -93,6 +93,10 @@ class _FakeExecutorGatekeeper:
                 "keys": tuple(payload["action"].get("keys", ())),
             }
         )
+        if action.kind is ActionKind.DONE:
+            return {"ok": True, "decision": {"kind": "done", "reason": "task complete"}}
+        if action.kind is ActionKind.FAIL:
+            return {"ok": True, "decision": {"kind": "failed", "reason": action.reason or "fail"}}
         if action.target_element_id != "btn-save":
             return {
                 "ok": True,
@@ -135,23 +139,24 @@ class TestSimulatedMultiStep:
         server_sock.close()
         stop = threading.Event()
 
-        def _serve_one():
+        def _serve_two():
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
                 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 srv.bind(("127.0.0.1", port))
                 srv.listen(4)
                 srv.settimeout(5)
                 try:
-                    conn, _ = srv.accept()
+                    for _ in range(2):
+                        conn, _ = srv.accept()
+                        with conn:
+                            payload = recv_json(conn)
+                            reply = _FakeExecutorGatekeeper(app)(None, None, payload, 1.0)
+                            send_json(conn, reply)
                 except OSError:
                     return
-                with conn:
-                    payload = recv_json(conn)
-                    reply = _FakeExecutorGatekeeper(app)(None, None, payload, 1.0)
-                    send_json(conn, reply)
             stop.set()
 
-        t = threading.Thread(target=_serve_one)
+        t = threading.Thread(target=_serve_two)
         t.start()
         planner = _ScriptedPlanner(
             [
@@ -259,6 +264,22 @@ class TestStopSemantics:
         )
         assert result.exit_code == EXIT_FAILED
         assert "budget exhausted" in result.reason
+
+    def test_done_traverses_gatekeeper_and_honors_refusal(self):
+        planner = _ScriptedPlanner([Action(kind=ActionKind.DONE, frame_id=1)])
+        calls = []
+
+        def _kill_switched(host, port, payload, timeout):
+            calls.append(payload["action"]["action"])
+            return {
+                "ok": True,
+                "decision": {"kind": "kill-switched", "reason": "kill switch engaged"},
+            }
+
+        result = ServiceLoop(_FakeObserver({}), planner, transport=_kill_switched).run("save")
+        assert calls == ["done"]
+        assert result.exit_code == EXIT_FAILED
+        assert result.steps[0].decision == "kill-switched"
 
     def test_invalid_timeout_refused_at_construction(self):
         with pytest.raises(ValueError):

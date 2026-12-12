@@ -90,7 +90,10 @@ class LocalElementPlanner:
             {
                 "step": getattr(h, "step", None),
                 "action": getattr(h, "action", None),
+                "target": getattr(h, "target", "") or None,
+                "detail": getattr(h, "detail", "") or None,
                 "decision": getattr(h, "decision", None),
+                "reason": getattr(h, "reason", "") or None,
             }
             for h in history[-6:]
         ]

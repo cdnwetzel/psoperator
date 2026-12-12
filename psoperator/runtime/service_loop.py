@@ -40,9 +40,23 @@ class StepSummary:
     action: str
     decision: str
     reason: str = ""
+    target: str = ""
+    detail: str = ""
 
     def line(self) -> str:
         return f"step {self.step}: {self.action} -> {self.decision} ({self.reason})"
+
+
+def _summarize_action(step: int, action: Any, decision: str, reason: str) -> StepSummary:
+    detail = action.text or ("+".join(action.keys) if action.keys else "")
+    return StepSummary(
+        step=step,
+        action=action.kind.value,
+        decision=decision,
+        reason=reason,
+        target=action.target_element_id or "",
+        detail=detail[:120],
+    )
 
 
 @dataclass
@@ -104,14 +118,6 @@ class ServiceLoop:
                     EXIT_FAILED, f"planner error: {type(exc).__name__}: {exc}", history
                 )
 
-            if action.kind is ActionKind.DONE:
-                history.append(StepSummary(step, "done", "done", "planner finished"))
-                return ServiceLoopResult(EXIT_DONE, "done", history)
-            if action.kind is ActionKind.FAIL:
-                reason = action.reason or "planner failed"
-                history.append(StepSummary(step, "fail", "failed", reason))
-                return ServiceLoopResult(EXIT_FAILED, reason, history)
-
             payload = {
                 "action": action.to_dict(),
                 "attestation": attestation.model_dump(mode="json"),
@@ -121,8 +127,8 @@ class ServiceLoop:
                 reply = self._transport(self._host, self._port, payload, self._timeout_s)
             except OSError as exc:
                 # Connect/send/recv socket failure after entering the transport:
-                # treat as unknown unless the planner's action was read-only.
-                if action.kind in (ActionKind.WAIT,):
+                # treat as unknown unless the action never mutates the screen.
+                if action.kind in (ActionKind.WAIT, ActionKind.DONE, ActionKind.FAIL):
                     return ServiceLoopResult(EXIT_FAILED, f"transport error: {exc}", history)
                 return ServiceLoopResult(
                     EXIT_OUTCOME_UNKNOWN,
@@ -140,13 +146,17 @@ class ServiceLoop:
 
             if reply.get("ok") is not True or not isinstance(reply.get("decision"), dict):
                 reason = str(reply.get("error") or "gatekeeper rejected the request")
-                history.append(StepSummary(step, action.kind.value, "refused", reason))
+                history.append(_summarize_action(step, action, "refused", reason))
                 return ServiceLoopResult(EXIT_FAILED, reason, history)
 
             decision = reply["decision"]
             kind = str(decision.get("kind") or "")
             reason = str(decision.get("reason") or "")
-            history.append(StepSummary(step, action.kind.value, kind, reason))
+            history.append(_summarize_action(step, action, kind, reason))
+            if action.kind is ActionKind.DONE and kind == "done":
+                return ServiceLoopResult(EXIT_DONE, reason or "done", history)
+            if action.kind is ActionKind.FAIL and kind == "failed":
+                return ServiceLoopResult(EXIT_FAILED, reason, history)
             if kind not in _CONTINUE_KINDS:
                 return ServiceLoopResult(EXIT_FAILED, f"stopped: {kind}: {reason}", history)
 
