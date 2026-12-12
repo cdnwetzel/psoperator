@@ -23,11 +23,15 @@ from psoperator.runtime.postconditions import (
     Postcondition,
     evaluate_postconditions,
 )
-from psoperator.runtime.service_loop import EXIT_DONE, EXIT_FAILED, ServiceLoop
+from psoperator.runtime.service_loop import EXIT_DONE, ServiceLoop
 from psoperator.services.gatekeeper import GatekeeperService
 
 EPOCH = "e" * 64
 KEY = AttestationKey("observer-v1", b"s" * 32)
+
+
+def _pc(kind: str, value: str = "") -> Postcondition:
+    return Postcondition(kind=kind, value=value)
 
 
 def _snapshot(frame_id: int, saved: bool = False) -> PerceptionSnapshot:
@@ -40,14 +44,9 @@ def _snapshot(frame_id: int, saved: bool = False) -> PerceptionSnapshot:
         screen_size=img.image.size,
         elements=tuple(
             UIElementRef(
-                element_id=f"el-{i}",
-                frame_id=frame_id,
-                label=label,
-                bbox=(5, 5, 30, 12),
-                control_type="text",
-                source="a11y",
+                element_id=f"el-{i}", frame_id=frame_id, label=v, bbox=(5, 5, 9, 9), source="a11y"
             )
-            for i, label in enumerate(labels)
+            for i, v in enumerate(labels)
         ),
     )
 
@@ -59,22 +58,16 @@ def _envelope(frame_id: int, saved: bool = False, at: float | None = None):
 
 def test_schema_and_evaluator():
     with pytest.raises(ValueError):
-        Postcondition(kind="text_present", value="  ")
+        _pc("text_present", "  ")
     conds = [
-        Postcondition(kind="text_present", value="unmodified"),
-        Postcondition(kind="element_present", value="el-0"),
-        Postcondition(kind="element_absent", value="el-9"),
-        Postcondition(kind="frame_changed"),
+        _pc("text_present", "unmodified"),
+        _pc("element_present", "el-0"),
+        _pc("element_absent", "el-9"),
+        _pc("frame_changed"),
     ]
-    assert Postcondition(kind="text_absent", value="merging record")
     assert evaluate_postconditions(conds, _snapshot(1), _snapshot(2, True)) == ()
     unmet = evaluate_postconditions(
-        [
-            Postcondition(kind="text_absent", value="unmodified"),
-            Postcondition(kind="frame_unchanged"),
-        ],
-        _snapshot(1),
-        _snapshot(2, True),
+        [_pc("text_absent", "unmodified"), _pc("frame_unchanged")], _snapshot(1), _snapshot(2, True)
     )
     assert unmet == ("text_absent:unmodified", "frame_unchanged")
 
@@ -92,7 +85,7 @@ class _Executor:
         return "ok"
 
 
-def _service(tmp_path, app, with_post_observer=True, at=1001.5):
+def _service(tmp_path, app, with_post_observer=True):
     config = load_config(
         audit_log_path=tmp_path / "audit.jsonl",
         risk_policy_path=tmp_path / "policy.json",
@@ -100,22 +93,26 @@ def _service(tmp_path, app, with_post_observer=True, at=1001.5):
     )
     executor = _Executor(app)
     freshness = FreshnessTracker()
-    gatekeeper = Gatekeeper(
-        config,
-        freshness,
-        AutoApprove(),
-        executor,
-        post_observer=(lambda: _snapshot(2, saved=app["saved"])) if with_post_observer else None,
+    state = {"after_id": 2}
+    post_obs = (
+        (lambda: _snapshot(state["after_id"], saved=app["saved"])) if with_post_observer else None
     )
-    gate = AttestationGate(AttestationKeyring([KEY]), expected_epoch=EPOCH, clock=lambda: at)
-    return GatekeeperService(gatekeeper, freshness, gate), executor, config
+    gatekeeper = Gatekeeper(config, freshness, AutoApprove(), executor, post_observer=post_obs)
+    gate = AttestationGate(
+        AttestationKeyring([KEY]),
+        expected_epoch=EPOCH,
+        clock=lambda: 1003.5,
+        record=gatekeeper.record_envelope_event,
+    )
+    return GatekeeperService(gatekeeper, freshness, gate), executor, config, state
 
 
 def _submit(service, envelope, action, conds):
+    att = envelope.model_dump(mode="json")
     return service.handle(
         {
             "action": action.to_dict(),
-            "attestation": envelope.model_dump(mode="json"),
+            "attestation": att,
             "context": {},
             "postconditions": [c.model_dump(mode="json") for c in conds],
         }
@@ -124,72 +121,69 @@ def _submit(service, envelope, action, conds):
 
 def test_executed_postconditions_record_before_after_hashes_and_fail_closed(tmp_path):
     app = {"saved": False}
-    service, executor, config = _service(tmp_path, app)
+    service, executor, config, state = _service(tmp_path, app)
     click = Action(ActionKind.CLICK, 1, target_element_id="el-0")
-    ok = _submit(
-        service, _envelope(1), click, [Postcondition(kind="text_present", value="unmodified")]
-    )
+    ok = _submit(service, _envelope(1), click, [_pc("text_present", "unmodified")])
     after_hash = _snapshot(2, True).frame_hash
     assert ok["decision"]["kind"] == "executed"
     assert ok["decision"]["postcondition_result"] == "passed"
     assert ok["decision"]["after_frame_hash"] == after_hash
 
-    # App stays saved; the inverted condition fails without retrying the click.
-    service._gate = AttestationGate(
-        AttestationKeyring([KEY]), expected_epoch=EPOCH, clock=lambda: 1002.5
-    )
+    # App stays saved; the inverted condition fails on unmet checks, never retried.
+    state["after_id"] = 3
     bad = _submit(
         service,
         _envelope(2, True),
         Action(ActionKind.CLICK, 2, target_element_id="el-0"),
-        [Postcondition(kind="text_absent", value="unmodified")],
+        [_pc("text_absent", "unmodified")],
     )
     assert bad["decision"]["kind"] == "postcondition-failed"
-    assert bad["decision"]["approved"] is False
+    assert bad["decision"]["postcondition_result"] == "failed:unmet:text_absent:unmodified"
     assert executor.calls == 2  # one execution per request, zero retries
 
     rows = [json.loads(line) for line in config.audit_log_path.read_text().splitlines()]
-    assert rows[0]["frame_hash"] == _snapshot(1).frame_hash
-    assert (rows[0]["after_frame_hash"], rows[0]["postcondition_result"]) == (after_hash, "passed")
-    assert rows[1]["decision"] == "postcondition-failed"
+    decisions = [r for r in rows if not r["decision"].startswith("ENVELOPE_")]
+    assert decisions[0]["frame_hash"] == _snapshot(1).frame_hash
+    assert decisions[0]["after_frame_hash"] == after_hash
+    assert decisions[0]["execution_result"] == "ok"
+    assert decisions[1]["decision"] == "postcondition-failed"
     assert verify(config.audit_log_path).ok
 
 
 def test_done_and_service_loop_require_verified_postconditions(tmp_path):
-    service, executor, _ = _service(tmp_path, {"saved": False})
-    conds = [Postcondition(kind="text_present", value="unmodified")]
+    service, executor, _, _ = _service(tmp_path, {"saved": False})
+    conds = [_pc("text_present", "unmodified"), _pc("frame_changed")]
     done = _submit(service, _envelope(1), Action(ActionKind.DONE, 1), conds)
     assert done["decision"]["kind"] == "postcondition-failed"
     assert executor.calls == 0
 
-    planner = SimpleNamespace(
-        plan=lambda snap, goal, history=(): Action(ActionKind.DONE, snap.frame_id)
+    # Multi-step loop through the real service: click (step 1) must NOT require
+    # the task postcondition yet; done (step 2) checks it against frame 1.
+    obs_frames = iter([_envelope(1, at=1001.2), _envelope(3, True, at=1003.0)])
+    actions = iter(
+        [Action(ActionKind.CLICK, 1, target_element_id="el-0"), Action(ActionKind.DONE, 3)]
     )
-    observer = SimpleNamespace(observe=lambda: _envelope(1))
-    unverified = _submit(service, _envelope(1, at=1001.1), Action(ActionKind.DONE, 1), conds)
-    loop = ServiceLoop(observer, planner, transport=lambda *a: unverified, postconditions=conds)
-    assert loop.run("finish").exit_code == EXIT_FAILED
-
-    verified_reply = {"ok": True, "decision": {"kind": "done", "postcondition_result": "passed"}}
-    loop_ok = ServiceLoop(
-        observer, planner, transport=lambda *a: verified_reply, postconditions=conds
+    planner = SimpleNamespace(plan=lambda snap, goal, history=(): next(actions))
+    observer = SimpleNamespace(observe=lambda: next(obs_frames))
+    loop = ServiceLoop(
+        observer,
+        planner,
+        transport=lambda h, p, payload, t: service.handle(payload),
+        postconditions=conds,
     )
-    result = loop_ok.run("finish")
+    result = loop.run("save and finish")
     assert result.exit_code == EXIT_DONE
-    assert result.steps[0].postcondition_result == "passed"
+    assert [s.postcondition_result for s in result.steps] == ["", "passed"]
 
 
 def test_missing_post_observer_and_oversized_list_fail_closed(tmp_path):
-    service, executor, _ = _service(tmp_path, {"saved": False}, with_post_observer=False)
+    service, executor, _, _ = _service(tmp_path, {"saved": False}, with_post_observer=False)
     click = Action(ActionKind.CLICK, 1, target_element_id="el-0")
-    res = _submit(service, _envelope(1), click, [Postcondition(kind="frame_changed")])
-    assert res["decision"]["kind"] == "execution-failed"
-    assert res["decision"]["postcondition_result"] == "failed:no-post-observer"
-    before = executor.calls
-    oversized = _submit(
-        service,
-        _envelope(1),
-        click,
-        [Postcondition(kind="frame_changed")] * (MAX_POSTCONDITIONS + 1),
-    )
-    assert oversized["ok"] is False and executor.calls == before
+    res = _submit(service, _envelope(1), click, [_pc("frame_changed")])
+    assert res["decision"]["kind"] == "denied"
+    assert executor.calls == 0  # refused BEFORE any real input is sent
+
+    service2, executor2, _, _ = _service(tmp_path / "b", {"saved": False})
+    many = [_pc("frame_changed")] * (MAX_POSTCONDITIONS + 1)
+    oversized = _submit(service2, _envelope(1), click, many)
+    assert oversized["ok"] is False and executor2.calls == 0

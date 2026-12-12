@@ -38,7 +38,11 @@ from psoperator.gatekeeper.risk import (
 from psoperator.perception.capture import Frame
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.runtime.freshness import FreshnessTracker
-from psoperator.runtime.postconditions import Postcondition, evaluate_postconditions
+from psoperator.runtime.postconditions import (
+    MAX_POSTCONDITIONS,
+    Postcondition,
+    evaluate_postconditions,
+)
 
 
 class DecisionKind(str, Enum):
@@ -50,6 +54,7 @@ class DecisionKind(str, Enum):
     DENIED = "denied"
     EXECUTION_FAILED = "execution-failed"
     POSTCONDITION_FAILED = "postcondition-failed"
+    POSTCONDITION_UNVERIFIED = "postcondition-unverified"
     DONE = "done"
     FAILED = "failed"
 
@@ -172,6 +177,7 @@ class Gatekeeper:
         *,
         require_bound_input: bool = False,
         postconditions: Sequence[Postcondition] = (),
+        before_frame_hash: str | None = None,
     ) -> Decision:
         # 1. global stop — fail closed, including terminal/no-op actions
         if killswitch.is_engaged(self._config.kill_switch_path):
@@ -182,6 +188,26 @@ class Gatekeeper:
                 approver="gatekeeper",
                 reason="kill switch engaged",
                 frame=frame,
+            )
+
+        # 1b. R-302: refuse unverifiable requests before approval or real input.
+        if len(postconditions) > MAX_POSTCONDITIONS:
+            return self._record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                "gatekeeper",
+                f"at most {MAX_POSTCONDITIONS} postconditions allowed",
+                frame,
+            )
+        if postconditions and self._executor.name != "dry-run" and self._post_observer is None:
+            return self._record(
+                DecisionKind.DENIED,
+                action,
+                None,
+                "gatekeeper",
+                "postconditions require a configured post-action observer",
+                frame,
             )
 
         # 2. freshness — fail closed
@@ -277,7 +303,9 @@ class Gatekeeper:
             unmet: tuple[str, ...] = ()
             if postconditions:
                 unmet = (
-                    evaluate_postconditions(postconditions, snapshot, snapshot)
+                    evaluate_postconditions(
+                        postconditions, snapshot, snapshot, baseline_hash=before_frame_hash
+                    )
                     if snapshot is not None
                     else ("missing-snapshot",)
                 )
@@ -290,7 +318,7 @@ class Gatekeeper:
                     "auto:terminal",
                     f"done postconditions unmet: {detail}",
                     frame,
-                    postcondition_result=f"failed: {detail}",
+                    postcondition_result=f"failed:unmet:{detail}",
                 )
             return self._record(
                 DecisionKind.DONE,
@@ -353,9 +381,7 @@ class Gatekeeper:
                 frame,
             )
         kind = DecisionKind.DRY_RUN if self._executor.name == "dry-run" else DecisionKind.EXECUTED
-        if not postconditions:
-            return self._record(kind, action, risk, approver, "ok", frame, outcome=outcome)
-        if kind is DecisionKind.DRY_RUN:
+        if kind is DecisionKind.DRY_RUN or self._post_observer is None:
             return self._record(
                 kind,
                 action,
@@ -364,7 +390,7 @@ class Gatekeeper:
                 "ok",
                 frame,
                 outcome=outcome,
-                postcondition_result="skipped:dry-run",
+                postcondition_result="skipped:dry-run" if postconditions else "",
             )
         return self._verify_postconditions(
             action, risk, approver, frame, snapshot, postconditions, outcome
@@ -380,17 +406,11 @@ class Gatekeeper:
         postconditions: Sequence[Postcondition],
         outcome: str,
     ) -> Decision:
-        # R-302: an executed action is only a verified success once a fresh
-        # observation satisfies every caller-declared postcondition. Failures
-        # are never retried here; a sensitive action needs a new approval.
-        def fail(code: str, reason: str, after_hash: str | None = None) -> Decision:
-            kind = (
-                DecisionKind.EXECUTION_FAILED
-                if code == "no-post-observer"
-                else DecisionKind.POSTCONDITION_FAILED
-            )
+        # R-302: capture fresh evidence after every real execution. A missing
+        # or stale after-frame leaves the outcome unknown; unmet checks fail.
+        def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
             return self._record(
-                kind,
+                DecisionKind.POSTCONDITION_UNVERIFIED,
                 action,
                 risk,
                 approver,
@@ -401,24 +421,32 @@ class Gatekeeper:
                 postcondition_result=f"failed:{code}",
             )
 
-        if self._post_observer is None:
-            return fail("no-post-observer", "postconditions supplied but no post-action observer")
+        assert self._post_observer is not None
         try:
             after = self._post_observer()
         except Exception as exc:
-            return fail(
+            return unverified(
                 "observation-error", f"post-action observation failed: {type(exc).__name__}: {exc}"
             )
-        if after.frame_id <= frame.frame_id:
-            return fail(
-                "stale-after-frame",
-                f"post-action frame_id={after.frame_id} did not advance past {frame.frame_id}",
-                after.frame_hash,
+        if snapshot is None or after.frame_id <= frame.frame_id:
+            code = "missing-snapshot" if snapshot is None else "stale-after-frame"
+            return unverified(
+                code, f"cannot verify postconditions on frame {after.frame_id}", after.frame_hash
             )
-        unmet = evaluate_postconditions(postconditions, snapshot or after, after)
+        unmet = evaluate_postconditions(postconditions, snapshot, after)
         if unmet:
             detail = ", ".join(unmet)
-            return fail(f" {detail}", f"postconditions unmet: {detail}", after.frame_hash)
+            return self._record(
+                DecisionKind.POSTCONDITION_FAILED,
+                action,
+                risk,
+                approver,
+                f"postconditions unmet: {detail}",
+                frame,
+                outcome=outcome,
+                after_frame_hash=after.frame_hash,
+                postcondition_result=f"failed:unmet:{detail}",
+            )
         return self._record(
             DecisionKind.EXECUTED,
             action,
@@ -428,7 +456,7 @@ class Gatekeeper:
             frame,
             outcome=outcome,
             after_frame_hash=after.frame_hash,
-            postcondition_result="passed",
+            postcondition_result="passed" if postconditions else "",
         )
 
     # --------------------------------------------------------------- internals
@@ -457,5 +485,6 @@ class Gatekeeper:
             reason=reason,
             after_frame_hash=after_frame_hash,
             postcondition_result=postcondition_result,
+            execution_result=outcome,
         )
         return d

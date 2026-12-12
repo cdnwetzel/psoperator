@@ -113,6 +113,7 @@ class ServiceLoop:
         if max_steps < 1:
             return ServiceLoopResult(EXIT_FAILED, "max_steps must be >= 1")
         history: list[StepSummary] = []
+        last_before_hash: str | None = None
         for step in range(1, max_steps + 1):
             try:
                 attestation: AttestedSnapshot = self._observer.observe()
@@ -131,10 +132,14 @@ class ServiceLoop:
                 "attestation": attestation.model_dump(mode="json"),
                 "context": {},
             }
-            if self._postconditions:
+            if self._postconditions and action.kind is ActionKind.DONE:
+                # Task-level postconditions gate completion, not intermediate steps.
                 payload["postconditions"] = [
                     p.model_dump(mode="json") for p in self._postconditions
                 ]
+                if last_before_hash is not None:
+                    payload["before_frame_hash"] = last_before_hash
+            last_before_hash = snapshot.frame_hash
             try:
                 reply = self._transport(self._host, self._port, payload, self._timeout_s)
             except OSError as exc:
@@ -173,6 +178,13 @@ class ServiceLoop:
                 return ServiceLoopResult(EXIT_DONE, reason or "done", history)
             if action.kind is ActionKind.FAIL and kind == "failed":
                 return ServiceLoopResult(EXIT_FAILED, reason, history)
+            if kind == "postcondition-unverified":
+                return ServiceLoopResult(
+                    EXIT_OUTCOME_UNKNOWN,
+                    f"outcome unknown: {reason}",
+                    history,
+                    outcome_unknown=True,
+                )
             if kind not in _CONTINUE_KINDS:
                 return ServiceLoopResult(EXIT_FAILED, f"stopped: {kind}: {reason}", history)
 

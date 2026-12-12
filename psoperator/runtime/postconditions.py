@@ -1,9 +1,4 @@
-"""R-302 explicit postconditions checked against fresh attested snapshots.
-
-An executed step or planner ``done`` is not success by itself: the caller names
-the observable checks (text/element present/absent, frame hash changed/unchanged)
-and the gatekeeper verifies them before recording success.
-"""
+"""R-302 explicit postconditions verified against fresh attested snapshots."""
 
 from __future__ import annotations
 
@@ -43,14 +38,16 @@ class Postcondition(BaseModel):
 
 def evaluate_postconditions(
     conditions: Sequence[Postcondition],
-    before: PerceptionSnapshot,
+    before: PerceptionSnapshot | None,
     after: PerceptionSnapshot,
+    *,
+    baseline_hash: str | None = None,
 ) -> tuple[str, ...]:
-    """Return the unmet conditions in declaration order; empty means all passed."""
-    if len(conditions) > MAX_POSTCONDITIONS:
+    """Return unmet conditions in order; empty means passed. Missing baseline fails delta checks."""
         raise ValueError(f"at most {MAX_POSTCONDITIONS} postconditions per action")
     labels = tuple(e.label.casefold() for e in after.elements)
     element_ids = frozenset(e.element_id for e in after.elements)
+    base_hash = baseline_hash or (before.frame_hash if before is not None else None)
     unmet: list[str] = []
     for cond in conditions:
         needle = cond.value.casefold()
@@ -64,9 +61,9 @@ def evaluate_postconditions(
         elif cond.kind == "element_absent":
             ok = cond.value not in element_ids
         elif cond.kind == "frame_changed":
-            ok = after.frame_hash != before.frame_hash
+            ok = base_hash is not None and after.frame_hash != base_hash
         elif cond.kind == "frame_unchanged":
-            ok = after.frame_hash == before.frame_hash
+            ok = base_hash is not None and after.frame_hash == base_hash
         if not ok:
             unmet.append(f"{cond.kind}:{cond.value}" if cond.value else cond.kind)
     return tuple(unmet)
