@@ -86,8 +86,9 @@ def verify_focus(
     ):
         raise FocusCheckError("target window runs at a higher or unknown integrity level")
     if observation.foreground_root:
-        if observation.foreground_instance is not None and (
-            observation.foreground_instance != observation.target_instance
+        if (
+            observation.foreground_instance is None
+            or observation.foreground_instance != observation.target_instance
         ):
             raise FocusCheckError("foreground window belongs to a different process instance")
         if (
@@ -119,7 +120,9 @@ class FocusGuard:
         ):
             raise FocusCheckError("action window_handle conflicts with the configured focus window")
         hwnd = action.window_handle or self._default_hwnd
-        obs = self._probe.observe(hwnd or 0)
+        if not hwnd or hwnd <= 0:
+            raise FocusCheckError(f"{action.kind.value} has no bound window_handle for focus check")
+        obs = self._probe.observe(hwnd)
         verify_focus(
             action, obs, default_hwnd=self._default_hwnd, expected_instance=self._expected_instance
         )

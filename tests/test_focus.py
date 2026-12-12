@@ -57,6 +57,7 @@ def test_verify_focus_accepts_matching_window_and_rejects_drift():
         _obs(target_integrity=None),
         _obs(executor_integrity=None),
         _obs(foreground_instance=(9999, 777)),
+        _obs(foreground_instance=None),
         _obs(foreground_integrity=0x3000),
         _obs(foreground_integrity=None),
     ]:
