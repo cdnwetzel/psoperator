@@ -9,7 +9,7 @@ import pytest
 from psoperator.cli import main
 from psoperator.runtime.actions import Action, ActionKind
 from psoperator.services.observer_client import ObserverUnavailable
-from tests.test_service_loop import _FakeObserver, _ScriptedPlanner
+from tests.test_service_loop import _attestation, _FakeObserver, _ScriptedPlanner
 
 
 @pytest.fixture
@@ -39,7 +39,10 @@ def test_run_rule_based_done_exits_0(workdir, monkeypatch, capsys):
         "psoperator.runtime.service_loop._send_and_recv",
         lambda h, p, payload, t: {
             "ok": True,
-            "decision": {"kind": "executed", "reason": "ok"},
+            "decision": {
+                "kind": "done" if payload["action"]["action"] == "done" else "executed",
+                "reason": "ok",
+            },
         },
     )
     assert main(["run", "save", "--json"]) == 0
@@ -106,10 +109,41 @@ def test_journey_step_observe_and_act(workdir, monkeypatch, capsys):
             "risk": "T1",
         }
     )
-    assert main(["journey-step", "--request", req]) == 0
+    assert main(["journey-step", "--request", req]) == 1
     act = json.loads(capsys.readouterr().out)
     assert act["decision"] == "refused"
     assert act["reason_code"] == "denied"
+
+
+def test_journey_step_frame_change_refuses_without_calling_gatekeeper(workdir, monkeypatch, capsys):
+    class _MovedObserver(_FakeObserver):
+        def observe(self):
+            return _attestation(99)
+
+    monkeypatch.setattr("psoperator.cli.ObserverClient", lambda *a, **k: _MovedObserver({}))
+
+    def _forbidden(*a):
+        raise AssertionError("gatekeeper must not be called on a changed frame")
+
+    monkeypatch.setattr("psoperator.runtime.service_loop._send_and_recv", _forbidden)
+    req = json.dumps(
+        {
+            "op": "act",
+            "expected_frame_id": 1,
+            "action": {"kind": "click", "frame_id": 1, "target_element_id": "btn-save"},
+        }
+    )
+    assert main(["journey-step", "--request", req]) == 1
+    assert json.loads(capsys.readouterr().out)["reason_code"] == "frame_changed"
+
+
+def test_config_rejects_non_finite_model_timeout(monkeypatch):
+    from psoperator.config import PSOperatorConfig
+
+    for bad in ("inf", "nan", "0", "99999"):
+        monkeypatch.setenv("PSOPERATOR_MODEL_TIMEOUT_S", bad)
+        with pytest.raises(ValueError):
+            PSOperatorConfig()
 
 
 def test_journey_step_lost_reply_maps_to_outcome_unknown(workdir, monkeypatch, capsys):

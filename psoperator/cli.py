@@ -351,13 +351,22 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
         return 0
     if op == "act":
         try:
-            attestation = observer.observe()
             action_spec = dict(payload["action"])
+            expected_frame = payload.get("expected_frame_id") or action_spec.get("frame_id")
+            expected_hash = payload.get("expected_frame_hash")
+            attestation = observer.observe()
+            snap = attestation.snapshot
+            if expected_frame is not None and int(expected_frame) != snap.frame_id:
+                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
+                return EXIT_FAILED
+            if expected_hash is not None and expected_hash != snap.frame_hash:
+                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
+                return EXIT_FAILED
             if "kind" in action_spec and "action" not in action_spec:
                 action_spec["action"] = action_spec.pop("kind")
-            action_spec.setdefault("frame_id", attestation.snapshot.frame_id)
-            action = parse_action(json.dumps(action_spec), attestation.snapshot.frame_id)
-        except (ObserverUnavailable, KeyError, ValueError) as exc:
+            action_spec["frame_id"] = snap.frame_id
+            action = parse_action(json.dumps(action_spec), snap.frame_id)
+        except (ObserverUnavailable, KeyError, TypeError, ValueError) as exc:
             print(json.dumps({"decision": "refused", "reason_code": f"invalid_step:{exc}"}))
             return EXIT_FAILED
         wire = {
@@ -384,9 +393,10 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
                     }
                 )
             )
-            return 0
+            return EXIT_FAILED
         kind = str(reply["decision"].get("kind") or "")
-        decision = "approved" if kind in ("executed", "dry-run") else "refused"
+        approved = kind in ("executed", "dry-run")
+        decision = "approved" if approved else "refused"
         print(
             json.dumps(
                 {
@@ -396,7 +406,7 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
                 }
             )
         )
-        return 0
+        return 0 if approved else EXIT_FAILED
     print(json.dumps({"error": f"unsupported op {op!r}"}))
     return EXIT_FAILED
 
