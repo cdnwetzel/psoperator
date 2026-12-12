@@ -83,7 +83,7 @@ class ServiceLoop:
         observer: Any,
         planner: Planner,
         gatekeeper_host: str = "127.0.0.1",
-        gatekeeper_port: int = 8766,
+        gatekeeper_port: int = 8765,
         *,
         ipc_timeout_s: float = 10.0,
         transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] = _send_and_recv,
