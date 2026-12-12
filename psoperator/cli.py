@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -62,6 +63,29 @@ def _parser() -> argparse.ArgumentParser:
     keygen.add_argument("--path", type=Path)
 
     commands.add_parser("gatekeeper", help="run the policy gatekeeper service")
+
+    run = commands.add_parser(
+        "run",
+        help="run a multi-step task through the observer -> planner -> gatekeeper services (R-306)",
+    )
+    run.add_argument("goal", help="task goal for the element planner")
+    run.add_argument("--max-steps", type=int, default=12)
+    run.add_argument(
+        "--llm",
+        action="store_true",
+        help="use the configured local element planner instead of the deterministic rule planner",
+    )
+    run.add_argument("--json", action="store_true", help="emit a JSON run summary")
+
+    step = commands.add_parser(
+        "journey-step",
+        help="perform one observe or gatekeeper-admitted action for a dx journey",
+    )
+    step.add_argument(
+        "--request",
+        required=True,
+        help='JSON request: {"op":"observe"} or {"op":"act","action":{...}} (or "-" for stdin)',
+    )
     return parser
 
 
@@ -207,6 +231,201 @@ def _run_observer_health(config: PSOperatorConfig) -> int:
     return 0 if health.status == "ready" else 1
 
 
+def _build_planner(config: PSOperatorConfig, use_llm: bool):
+    from psoperator.planning.planner import LocalElementPlanner, RuleBasedPlanner
+
+    if not use_llm:
+        return RuleBasedPlanner()
+    return LocalElementPlanner(
+        config.model_endpoint,
+        config.model_name,
+        config.model_api_key,
+        config.model_timeout_s,
+    )
+
+
+def _run_agent_task(
+    config: PSOperatorConfig, goal: str, max_steps: int, use_llm: bool, as_json: bool
+) -> int:
+    from psoperator.runtime.service_loop import ServiceLoop
+
+    observer = ObserverClient(
+        config.observer_host,
+        config.observer_port,
+        timeout=config.observer_timeout_s,
+    )
+    planner = _build_planner(config, use_llm)
+    try:
+        loop = ServiceLoop(
+            observer,
+            planner,
+            config.gatekeeper_host,
+            config.gatekeeper_port,
+            ipc_timeout_s=config.observer_timeout_s,
+        )
+        result = loop.run(goal, max_steps=max_steps)
+    finally:
+        close = getattr(planner, "close", None)
+        if close is not None:
+            close()
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "exit_code": result.exit_code,
+                    "reason": result.reason,
+                    "outcome_unknown": result.outcome_unknown,
+                    "steps": [
+                        {
+                            "step": s.step,
+                            "action": s.action,
+                            "target": s.target,
+                            "detail": s.detail,
+                            "decision": s.decision,
+                            "reason": s.reason,
+                        }
+                        for s in result.steps
+                    ],
+                }
+            )
+        )
+    else:
+        for summary in result.steps:
+            print(summary.line())
+        print(f"exit={result.exit_code}: {result.reason}")
+    return result.exit_code
+
+
+def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
+    """Single-step bridge for ``dx verify-gui --journey`` (surface=windows_uia)."""
+    import base64
+
+    from psoperator.common.ipc import IPCError
+    from psoperator.runtime.actions import parse_action
+    from psoperator.runtime.service_loop import (
+        EXIT_FAILED,
+        EXIT_OUTCOME_UNKNOWN,
+        _send_and_recv,
+    )
+
+    raw = sys.stdin.read() if raw_request == "-" else raw_request
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        print(json.dumps({"error": f"invalid JSON: {exc}"}))
+        return EXIT_FAILED
+    if not isinstance(payload, dict):
+        print(json.dumps({"error": "request must be a JSON object"}))
+        return EXIT_FAILED
+    op = payload.get("op")
+    observer = ObserverClient(
+        config.observer_host,
+        config.observer_port,
+        timeout=config.observer_timeout_s,
+    )
+    if op == "observe":
+        try:
+            attestation = observer.observe()
+        except ObserverUnavailable as exc:
+            print(json.dumps({"error": str(exc)}))
+            return EXIT_FAILED
+        snap = attestation.snapshot
+        print(
+            json.dumps(
+                {
+                    "state": {
+                        "frame_id": snap.frame_id,
+                        "elements": [
+                            {"id": e.element_id, "label": e.label, "role": e.control_type}
+                            for e in snap.elements
+                        ],
+                    },
+                    "frame_png_b64": (
+                        base64.b64encode(snap.png_bytes).decode("ascii")
+                        if getattr(snap, "png_bytes", None)
+                        else None
+                    ),
+                    "observer": {
+                        "key_id": attestation.body.key_id,
+                        "frame_hash": snap.frame_hash,
+                    },
+                }
+            )
+        )
+        return 0
+    if op == "act":
+        try:
+            action_spec = dict(payload["action"])
+            expected_frame = payload.get("expected_frame_id")
+            expected_hash = payload.get("expected_frame_hash")
+            if (
+                type(expected_frame) is not int
+                or not isinstance(expected_hash, str)
+                or not expected_hash
+            ):
+                print(json.dumps({"decision": "refused", "reason_code": "missing_frame_evidence"}))
+                return EXIT_FAILED
+            if (
+                action_spec.get("frame_id") is not None
+                and action_spec["frame_id"] != expected_frame
+            ):
+                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
+                return EXIT_FAILED
+            attestation = observer.observe()
+            snap = attestation.snapshot
+            if expected_frame != snap.frame_id or expected_hash != snap.frame_hash:
+                print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
+                return EXIT_FAILED
+            if "kind" in action_spec and "action" not in action_spec:
+                action_spec["action"] = action_spec.pop("kind")
+            action_spec["frame_id"] = snap.frame_id
+            action = parse_action(json.dumps(action_spec), snap.frame_id)
+        except (ObserverUnavailable, KeyError, TypeError, ValueError) as exc:
+            print(json.dumps({"decision": "refused", "reason_code": f"invalid_step:{exc}"}))
+            return EXIT_FAILED
+        wire = {
+            "action": action.to_dict(),
+            "attestation": attestation.model_dump(mode="json"),
+            "context": payload.get("context") or {},
+        }
+        try:
+            reply = _send_and_recv(
+                config.gatekeeper_host,
+                config.gatekeeper_port,
+                wire,
+                config.observer_timeout_s,
+            )
+        except (OSError, IPCError) as exc:
+            print(json.dumps({"decision": "outcome_unknown", "reason_code": f"reply_lost:{exc}"}))
+            return EXIT_OUTCOME_UNKNOWN
+        if reply.get("ok") is not True or not isinstance(reply.get("decision"), dict):
+            print(
+                json.dumps(
+                    {
+                        "decision": "refused",
+                        "reason_code": str(reply.get("error") or "envelope_rejected"),
+                    }
+                )
+            )
+            return EXIT_FAILED
+        kind = str(reply["decision"].get("kind") or "")
+        approved = kind in ("executed", "dry-run")
+        decision = "approved" if approved else "refused"
+        print(
+            json.dumps(
+                {
+                    "decision": decision,
+                    "reason_code": kind or "unknown",
+                    "detail": reply["decision"].get("reason"),
+                }
+            )
+        )
+        return 0 if approved else EXIT_FAILED
+    print(json.dumps({"error": f"unsupported op {op!r}"}))
+    return EXIT_FAILED
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     config = load_config()
@@ -262,4 +481,11 @@ def main(argv: list[str] | None = None) -> int:
         return _run_attestation_keygen(config, args.path, args.key_id)
     if args.command == "gatekeeper":
         return _run_gatekeeper(config)
+    if args.command == "run":
+        if args.max_steps < 1:
+            print("--max-steps must be >= 1", file=sys.stderr)
+            return 2
+        return _run_agent_task(config, args.goal, args.max_steps, args.llm, args.json)
+    if args.command == "journey-step":
+        return _run_journey_step(config, args.request)
     raise AssertionError(f"unhandled command {args.command}")

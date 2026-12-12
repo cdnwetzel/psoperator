@@ -86,7 +86,7 @@ class ServiceLoop:
         gatekeeper_port: int = 8765,
         *,
         ipc_timeout_s: float = 10.0,
-        transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] = _send_and_recv,
+        transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] | None = None,
     ) -> None:
         if not (0 < ipc_timeout_s <= 3600):
             raise ValueError("ipc_timeout_s must be positive and <= 3600")
@@ -95,7 +95,7 @@ class ServiceLoop:
         self._host = gatekeeper_host
         self._port = gatekeeper_port
         self._timeout_s = ipc_timeout_s
-        self._transport = transport
+        self._transport = transport if transport is not None else _send_and_recv
 
     def run(self, goal: str, max_steps: int = 12) -> ServiceLoopResult:
         if max_steps < 1:
