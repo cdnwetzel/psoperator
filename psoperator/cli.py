@@ -24,6 +24,7 @@ from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.remote_executor import RemoteExecutor
 from psoperator.perception.snapshot import SnapshotBuilder
 from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.runtime.postconditions import MAX_POSTCONDITIONS, Postcondition
 from psoperator.services.executor import build_executor
 from psoperator.services.executor import serve as serve_executor
 from psoperator.services.gatekeeper import serve as serve_gatekeeper
@@ -76,6 +77,16 @@ def _parser() -> argparse.ArgumentParser:
         help="use the configured local element planner instead of the deterministic rule planner",
     )
     run.add_argument("--json", action="store_true", help="emit a JSON run summary")
+    run.add_argument(
+        "--postcondition",
+        action="append",
+        default=[],
+        metavar="KIND[:VALUE]",
+        help="verified success check (repeatable): text/element present/absent, frame_changed",
+    )
+    run.add_argument(
+        "--postconditions-file", type=Path, help="JSON list of {kind, value} postconditions"
+    )
 
     step = commands.add_parser(
         "journey-step",
@@ -254,8 +265,28 @@ def _build_planner(config: PSOperatorConfig, use_llm: bool):
     )
 
 
+def _parse_postconditions(items: list[str], path: Path | None) -> list[Postcondition]:
+    specs: list[object] = []
+    if path is not None:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, list):
+            raise ValueError("postconditions file must contain a JSON list")
+        specs.extend(loaded)
+    for item in items:
+        kind, sep, value = item.partition(":")
+        specs.append({"kind": kind.strip(), "value": value} if sep else {"kind": kind.strip()})
+    if len(specs) > MAX_POSTCONDITIONS:
+        raise ValueError(f"at most {MAX_POSTCONDITIONS} postconditions allowed")
+    return [Postcondition.model_validate(spec) for spec in specs]
+
+
 def _run_agent_task(
-    config: PSOperatorConfig, goal: str, max_steps: int, use_llm: bool, as_json: bool
+    config: PSOperatorConfig,
+    goal: str,
+    max_steps: int,
+    use_llm: bool,
+    as_json: bool,
+    postconditions: list[Postcondition],
 ) -> int:
     from psoperator.runtime.service_loop import ServiceLoop
 
@@ -272,6 +303,7 @@ def _run_agent_task(
             config.gatekeeper_host,
             config.gatekeeper_port,
             ipc_timeout_s=config.observer_timeout_s,
+            postconditions=postconditions,
         )
         result = loop.run(goal, max_steps=max_steps)
     finally:
@@ -402,6 +434,8 @@ def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
             "attestation": attestation.model_dump(mode="json"),
             "context": payload.get("context") or {},
         }
+        if payload.get("postconditions") is not None:
+            wire["postconditions"] = payload["postconditions"]
         try:
             reply = _send_and_recv(
                 config.gatekeeper_host,
@@ -509,7 +543,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_steps < 1:
             print("--max-steps must be >= 1", file=sys.stderr)
             return 2
-        return _run_agent_task(config, args.goal, args.max_steps, args.llm, args.json)
+        try:
+            postconditions = _parse_postconditions(args.postcondition, args.postconditions_file)
+        except (OSError, ValueError) as exc:
+            print(f"invalid postconditions: {exc}", file=sys.stderr)
+            return 2
+        return _run_agent_task(
+            config, args.goal, args.max_steps, args.llm, args.json, postconditions
+        )
     if args.command == "journey-step":
         return _run_journey_step(config, args.request)
     raise AssertionError(f"unhandled command {args.command}")
