@@ -105,7 +105,18 @@ def test_assert_env_preflight(capsys):
         "name": "NJCOURTS_WRITS_SANDBOX_ROOT",
         "equals": r"C:\Temp\writs-e2e",
     }
-    assert _run(capsys, {"op": "act", "action": action}, adapter)[1]["decision"] == "approved"
+    cond = [{"env_equals": {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}}]
+    assert (
+        _run(capsys, {"op": "act", "action": action, "postconditions": cond}, adapter)[1][
+            "decision"
+        ]
+        == "approved"
+    )
+    bad = [{"env_equals": {"NJCOURTS_WRITS_SANDBOX_ROOT": "other"}}]
+    _assert_unknown(
+        _run(capsys, {"op": "act", "action": action, "postconditions": bad}, adapter),
+        "postcondition-unverified",
+    )
     code, reply = _run(capsys, {"op": "act", "action": action}, adapter, env={})
     assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "sandbox_env_mismatch")
 
