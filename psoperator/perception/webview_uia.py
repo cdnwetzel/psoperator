@@ -99,7 +99,9 @@ def _subtree(root: Any, max_nodes: int) -> list[Any]:
     return out
 
 
-def _control_of(wrapper: Any, pattern_getter: Callable[[Any, str], Any]) -> UiaControl:
+def _control_of(
+    wrapper: Any, pattern_getter: Callable[[Any, str], Any], *, include_values: bool = True
+) -> UiaControl:
     try:
         info, r = wrapper.element_info, wrapper.rectangle()
         ctype, name, aid = (
@@ -113,11 +115,13 @@ def _control_of(wrapper: Any, pattern_getter: Callable[[Any, str], Any]) -> UiaC
         )
     except Exception as exc:
         raise WebView2UiaError("UIA control properties could not be read") from exc
-    try:
-        raw = pattern_getter(wrapper, "Value").CurrentValue
-        value = raw if isinstance(raw, str) else None
-    except Exception:
-        value = None
+    value = None
+    if include_values:
+        try:
+            raw = pattern_getter(wrapper, "Value").CurrentValue
+            value = raw if isinstance(raw, str) else None
+        except Exception:
+            value = None
     return UiaControl(ctype, name, aid, rect, enabled, value)
 
 
@@ -178,10 +182,14 @@ class WebView2Uia:
         return out
 
     def controls(
-        self, *, automation_id: str | None = None, control_type: str | None = None
+        self,
+        *,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        include_values: bool = True,
     ) -> list[UiaControl]:
         return [
-            _control_of(w, self._pattern_getter)
+            _control_of(w, self._pattern_getter, include_values=include_values)
             for w in self._matches(automation_id=automation_id, control_type=control_type)
         ]
 

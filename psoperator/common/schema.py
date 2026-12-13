@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr, model_validator
 
 MAX_SNAPSHOT_ELEMENTS = 512
 MAX_ELEMENT_LABEL_CHARS = 512
@@ -128,6 +128,16 @@ class ObserverRequest(BaseModel):
 
     version: Literal[2]
     op: Literal["observe", "health"]
+    webview_window_class: StrictStr = Field(default="", max_length=256)
+    webview_hwnd: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+
+    @model_validator(mode="after")
+    def _webview_fields_valid(self) -> "ObserverRequest":
+        if self.webview_hwnd is not None and not self.webview_window_class:
+            raise ValueError("webview_hwnd requires webview_window_class")
+        if self.op != "observe" and (self.webview_window_class or self.webview_hwnd is not None):
+            raise ValueError("webview_* fields are only valid for op='observe'")
+        return self
 
 
 class ObserverHealth(BaseModel):
