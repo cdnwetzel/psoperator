@@ -234,7 +234,7 @@ def test_fill_uia_control_present_and_enabled_variants(capsys, fast_clock):
     _assert_unknown(_run(capsys, missing, _FakeAdapter(0x100)), "postcondition-unverified")
 
     disabled = _FakeAdapter(0x100)
-    disabled.extra_controls.append(UiaControl("Button", "Stop", "stop", (5, 6, 7, 8), False, None))
+    disabled.stop_enabled = False
     only_enabled = {**_click(), "postconditions": [{"control_present": {"automation_id": "stop"}}]}
     assert _run(capsys, only_enabled, disabled)[1]["decision"] == "approved"
 
@@ -244,7 +244,7 @@ def test_fill_uia_control_present_and_enabled_variants(capsys, fast_clock):
     }
     assert _run(capsys, want_disabled, disabled)[1]["decision"] == "approved"
 
-    code, reply = wj._check_postconditions(adapter, [{"env_equals": {"A": "B"}}])
+    reply, code = wj._check_postconditions(adapter, [{"env_equals": {"A": "B"}}])
     assert code == EXIT_OUTCOME_UNKNOWN and reply["reason_code"] == "postcondition-unverified"
 
 
