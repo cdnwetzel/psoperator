@@ -72,12 +72,23 @@ def _validate_postconditions(raw: Any, kind: str) -> list[dict[str, Any]] | None
         return []
     if not isinstance(raw, list):
         return None
-    if kind in ("click_uia", "assert_env"):
+    if kind == "click_uia":
         return [] if not raw else None
-    if kind != "fill_uia":
+    if kind not in ("fill_uia", "assert_env"):
         return None
     for cond in raw:
-        if not isinstance(cond, dict) or set(cond) != {"control_value_equals"}:
+        if not isinstance(cond, dict) or len(cond) != 1:
+            return None
+        if set(cond) == {"env_equals"}:
+            mapping = cond["env_equals"]
+            if not (
+                isinstance(mapping, dict)
+                and mapping
+                and all(isinstance(k, str) and k and isinstance(v, str) for k, v in mapping.items())
+            ):
+                return None
+            continue
+        if kind != "fill_uia" or set(cond) != {"control_value_equals"}:
             return None
         c = cond["control_value_equals"]
         if not isinstance(c, dict) or set(c) != {"automation_id", "text"}:
@@ -173,6 +184,9 @@ def run_webview_journey_step(
             return _reply(*_failed_decision("invalid_assert_env"))
         if env.get(name) != expected:
             return _reply(*_failed_decision("sandbox_env_mismatch"))
+        for cond in conds:
+            if any(env.get(k) != v for k, v in cond["env_equals"].items()):
+                return _reply(*_unknown_reply("postcondition-unverified"))
         return _reply({"decision": "approved", "reason_code": "env_verified"})
 
     control = action.get("control")
