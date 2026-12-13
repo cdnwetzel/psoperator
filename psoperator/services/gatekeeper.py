@@ -112,6 +112,8 @@ class GatekeeperService:
                 "before_frame_hash": snapshot.frame_hash,
                 "after_frame_hash": getattr(decision, "after_frame_hash", None),
                 "postcondition_result": getattr(decision, "postcondition_result", ""),
+                "audit_seq": getattr(decision, "audit_seq", None),
+                "audit_hash": getattr(decision, "audit_hash", ""),
             },
         }
 
