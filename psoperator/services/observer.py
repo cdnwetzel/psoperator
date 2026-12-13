@@ -23,6 +23,7 @@ from psoperator.common.schema import (
 from psoperator.config import PSOperatorConfig
 from psoperator.perception.capture import Frame, MSSCapture, ScreenCapture
 from psoperator.perception.snapshot import SnapshotBuilder
+from psoperator.perception.webview_snapshot import WebView2SnapshotBuilder
 
 MAX_OBSERVER_ERROR_CHARS = 512
 OBSERVER_UNAVAILABLE_PREFIX = "observer unavailable: "
@@ -37,11 +38,13 @@ class ObserverService:
         signer: SnapshotSigner,
         snapshot_builder: SnapshotBuilder | None = None,
         *,
+        webview_builder: WebView2SnapshotBuilder | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._capture = capture
         self._signer = signer
         self._snapshots = snapshot_builder or SnapshotBuilder()
+        self._webview_builder = webview_builder
         self._clock = clock
         self._started_at = clock()
         self._last_success_at: float | None = None
@@ -84,7 +87,7 @@ class ObserverService:
             health=self.health().model_dump(mode="json"),
         )
 
-    def _observe(self) -> dict:
+    def _observe(self, webview_window_class: str = "", webview_hwnd: int | None = None) -> dict:
         if self._closed:
             return self._failure("observer unavailable: service is stopped")
         try:
@@ -93,7 +96,14 @@ class ObserverService:
             # Re-hash the pixels here instead of trusting a capture backend's
             # claimed digest; the observer owns the evidence it publishes.
             frame = Frame.from_image(sequence, source.image, captured_at=self._clock())
-            snapshot = self._snapshots.build(frame)
+            if webview_window_class:
+                if self._webview_builder is None:
+                    raise ValueError("observer has no WebView2 snapshot builder configured")
+                snapshot = self._webview_builder.build(
+                    frame, window_class=webview_window_class, hwnd=webview_hwnd
+                )
+            else:
+                snapshot = self._snapshots.build(frame)
             if (
                 snapshot.frame_id != frame.frame_id
                 or snapshot.captured_at != frame.captured_at
@@ -125,7 +135,7 @@ class ObserverService:
             return self._failure(f"invalid observer request: {exc}")
         if request.op == "health":
             return self._response(ok=True, health=self.health().model_dump(mode="json"))
-        return self._observe()
+        return self._observe(request.webview_window_class, request.webview_hwnd)
 
     def close(self) -> None:
         if self._closed:
@@ -156,9 +166,11 @@ def serve(
     capture: ScreenCapture,
     signer: SnapshotSigner,
     snapshot_builder: SnapshotBuilder | None = None,
+    *,
+    webview_builder: WebView2SnapshotBuilder | None = None,
 ) -> None:
     """Serve until interrupted, always releasing the capture backend."""
-    service = ObserverService(capture, signer, snapshot_builder)
+    service = ObserverService(capture, signer, snapshot_builder, webview_builder=webview_builder)
     try:
         IPCServer(host, port).serve_forever(service.handle)
     finally:

@@ -23,6 +23,7 @@ from psoperator.gatekeeper.audit import verify
 from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.remote_executor import RemoteExecutor
 from psoperator.perception.snapshot import SnapshotBuilder
+from psoperator.perception.webview_snapshot import WebView2SnapshotBuilder
 from psoperator.runtime.freshness import FreshnessTracker
 from psoperator.runtime.postconditions import MAX_POSTCONDITIONS, Postcondition
 from psoperator.services.executor import build_executor
@@ -261,7 +262,14 @@ def _run_observer(config: PSOperatorConfig, backend: str | None) -> int:
         f"observer listening on {config.observer_host}:{config.observer_port} ({selected})",
         flush=True,
     )
-    serve_observer(config.observer_host, config.observer_port, capture, signer, snapshots)
+    serve_observer(
+        config.observer_host,
+        config.observer_port,
+        capture,
+        signer,
+        snapshots,
+        webview_builder=WebView2SnapshotBuilder(max_elements=config.observer_max_elements),
+    )
     return 0
 
 

@@ -29,12 +29,12 @@ class ObserverClient:
         self._port = port
         self._timeout = timeout
 
-    def _call(self, op: str) -> dict:
+    def _call(self, op: str, **extra: object) -> dict:
         try:
             response = ipc_request(
                 self._host,
                 self._port,
-                {"version": OBSERVER_PROTOCOL_VERSION, "op": op},
+                {"version": OBSERVER_PROTOCOL_VERSION, "op": op, **extra},
                 timeout=self._timeout,
             )
         except (IPCError, OSError) as exc:
@@ -59,8 +59,18 @@ class ObserverClient:
             raise ObserverUnavailable(str(response.get("error", "invalid health response")), health)
         return health
 
-    def observe(self) -> AttestedSnapshot:
-        response = self._call("observe")
+    def observe(
+        self,
+        *,
+        webview_window_class: str | None = None,
+        webview_hwnd: int | None = None,
+    ) -> AttestedSnapshot:
+        extra: dict[str, object] = {}
+        if webview_window_class is not None:
+            extra["webview_window_class"] = webview_window_class
+        if webview_hwnd is not None:
+            extra["webview_hwnd"] = webview_hwnd
+        response = self._call("observe", **extra)
         health = self._health(response)
         if not response.get("ok"):
             raise ObserverUnavailable(str(response.get("error", "observation failed")), health)
