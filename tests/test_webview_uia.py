@@ -187,8 +187,9 @@ def test_fill_sets_value_verifies_readback_and_returns_hash():
 def test_com_pattern_failures_propagate_as_webview_errors(method, args, target, pattern):
     adapter, state, _, _, _ = _fixture()
     state["children"][target]._raise_com = True
-    with pytest.raises(WebView2UiaError, match=pattern):
+    with pytest.raises(WebView2UiaError, match=pattern) as excinfo:
         getattr(adapter, method)(*args)
+    assert excinfo.value.unverified is True
     assert [len(c.calls) for c in state["children"]] == [1 if i == target else 0 for i in range(3)]
 
 
@@ -201,18 +202,24 @@ def test_read_value_and_fill_edge_cases():
             raise RuntimeError("stale COM element")
 
     adapter._pattern_getter = lambda w, name: _StaleValue()
-    with pytest.raises(WebView2UiaError, match="value unreadable"):
+    with pytest.raises(WebView2UiaError, match="value unreadable") as excinfo:
         adapter.read_value("list")
-    assert state["children"][0].calls == []
+    assert excinfo.value.unverified is False and state["children"][0].calls == []
+    adapter, _, case_edit, _, _ = _fixture()
+    adapter._root_factory = lambda h: (_ for _ in ()).throw(RuntimeError("COM open failed"))
+    with pytest.raises(WebView2UiaError, match="root could not be opened") as excinfo:
+        adapter.controls()
+    assert excinfo.value.unverified is False
     adapter, _, case_edit, _, _ = _fixture()
     case_edit._ignore_set = True
-    with pytest.raises(WebView2UiaError, match="read-back mismatch"):
+    with pytest.raises(WebView2UiaError, match="read-back mismatch") as excinfo:
         adapter.fill("list", "new value")
+    assert excinfo.value.unverified is True
     for bad_text in (123, None, "x" * 10_001):
         adapter, _, case_edit, _, _ = _fixture()
-        with pytest.raises(WebView2UiaError):
+        with pytest.raises(WebView2UiaError) as excinfo:
             adapter.fill("list", bad_text)
-        assert case_edit.calls == []
+        assert excinfo.value.unverified is False and case_edit.calls == []
 
 
 @pytest.mark.skipif(sys.platform != "win32" or not _LIVE_EXE, reason="set PSOP_WEBVIEW2_TEST_EXE")
