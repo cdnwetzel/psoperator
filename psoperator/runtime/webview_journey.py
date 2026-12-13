@@ -9,6 +9,7 @@ import ctypes
 import io
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from typing import Any
@@ -116,7 +117,7 @@ def _validate_postconditions(raw: Any, kind: str) -> list[dict[str, Any]] | None
 
 
 def _check_postconditions(
-    adapter: WebView2Uia, conds: list[dict[str, Any]]
+    adapter: WebView2Uia, conds: list[dict[str, Any]], *, settle_timeout_s: float = 2.0
 ) -> tuple[dict[str, Any], int] | None:
     """Re-read state after a fill/click; None means verified, else exit 3."""
     for cond in conds:
@@ -130,12 +131,21 @@ def _check_postconditions(
                 return _unknown_reply("postcondition-unverified")
         elif "control_present" in cond:
             check = cond["control_present"]
-            try:
-                matches = adapter.controls(automation_id=check["automation_id"])
-            except Exception as exc:
-                return _unknown_reply("postcondition-unverified", str(exc))
-            if len(matches) != 1 or ("enabled" in check and matches[0].enabled != check["enabled"]):
-                return _unknown_reply("postcondition-unverified")
+            deadline = time.monotonic() + settle_timeout_s
+            while True:
+                try:
+                    matches = adapter.controls(automation_id=check["automation_id"])
+                except Exception as exc:
+                    return _unknown_reply("postcondition-unverified", str(exc))
+                if (
+                    len(matches) == 1
+                    and matches[0].automation_id == check["automation_id"]
+                    and ("enabled" not in check or matches[0].enabled == check["enabled"])
+                ):
+                    break
+                if time.monotonic() >= deadline:
+                    return _unknown_reply("postcondition-unverified")
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
     return None
 
 

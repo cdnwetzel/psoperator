@@ -168,6 +168,29 @@ def test_click_uia_control_present_postcondition(capsys):
     assert code == 0 and reply["decision"] == "approved"
     assert adapter.calls == [("click", "go")]
 
+    class _DelayedAdapter(_FakeAdapter):
+        def __init__(self, hwnd):
+            super().__init__(hwnd)
+            self.reads = 0
+
+        def controls(self, *, automation_id=None):
+            self.reads += 1
+            if self.reads < 4:
+                return [
+                    c
+                    for c in [
+                        UiaControl(
+                            "Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"]
+                        )
+                    ]
+                    if automation_id is None or c.automation_id == automation_id
+                ]
+            return super().controls(automation_id=automation_id)
+
+    delayed = _DelayedAdapter(0x100)
+    code, reply = _run(capsys, _click(postconditions=cond), delayed)
+    assert code == 0 and reply["decision"] == "approved" and delayed.reads >= 4
+
     adapter = _FakeAdapter(0x100)
     gone = [{"control_present": {"automation_id": "go", "enabled": True}}]
     _assert_unknown(_run(capsys, _click(postconditions=gone), adapter), "postcondition-unverified")
