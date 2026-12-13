@@ -21,13 +21,24 @@ SANDBOX = {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}
 class _FakeAdapter:
     def __init__(self, hwnd):
         self.hwnd, self.values, self.calls = hwnd, {"root": r"C:\example\old"}, []
-        self.fail_with = self.read_fail_with = None
+        self.fail_with = self.read_fail_with = self.controls_fail_with = None
+        self.stop_enabled = True
+        self.extra_controls = []
 
-    def controls(self):
-        return [
+    def controls(self, *, automation_id=None):
+        if self.controls_fail_with:
+            raise self.controls_fail_with
+        controls = [
             UiaControl("Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"]),
-            UiaControl("Button", "Go", "go", (5, 6, 7, 8), True, None),
+            *self.extra_controls,
         ]
+        if ("click", "go") in self.calls:
+            controls.append(
+                UiaControl("Button", "Stop", "stop", (5, 6, 7, 8), self.stop_enabled, None)
+            )
+        else:
+            controls.append(UiaControl("Button", "Go", "go", (5, 6, 7, 8), True, None))
+        return [c for c in controls if automation_id is None or c.automation_id == automation_id]
 
     def fill(self, aid, text):
         self.calls.append(("fill", aid, text))
@@ -154,13 +165,113 @@ def test_click_invoke_failure_is_outcome_unknown_and_focus_loss_is_refused(capsy
     _assert_unknown(_run(capsys, _click(), adapter), "webview_uia_unverified")
 
 
+@pytest.fixture
+def fast_clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(wj.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(wj.time, "sleep", lambda s: now.__setitem__(0, now[0] + max(s, 0.001)))
+
+
+def test_click_uia_control_present_postcondition(capsys, fast_clock):
+    adapter = _FakeAdapter(0x100)
+    cond = [{"control_present": {"automation_id": "stop", "enabled": True}}]
+    code, reply = _run(capsys, _click(postconditions=cond), adapter)
+    assert code == 0 and reply["decision"] == "approved"
+    assert adapter.calls == [("click", "go")]
+
+    class _DelayedAdapter(_FakeAdapter):
+        def __init__(self, hwnd):
+            super().__init__(hwnd)
+            self.reads = 0
+
+        def controls(self, *, automation_id=None):
+            self.reads += 1
+            if self.reads < 4:
+                return [
+                    c
+                    for c in [
+                        UiaControl(
+                            "Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"]
+                        )
+                    ]
+                    if automation_id is None or c.automation_id == automation_id
+                ]
+            return super().controls(automation_id=automation_id)
+
+    delayed = _DelayedAdapter(0x100)
+    code, reply = _run(capsys, _click(postconditions=cond), delayed)
+    assert code == 0 and reply["decision"] == "approved" and delayed.reads >= 4
+
+    adapter = _FakeAdapter(0x100)
+    gone = [{"control_present": {"automation_id": "go", "enabled": True}}]
+    _assert_unknown(_run(capsys, _click(postconditions=gone), adapter), "postcondition-unverified")
+    assert adapter.calls == [("click", "go")]
+
+    adapter = _FakeAdapter(0x100)
+    adapter.stop_enabled = False
+    _assert_unknown(_run(capsys, _click(postconditions=cond), adapter), "postcondition-unverified")
+
+    adapter = _FakeAdapter(0x100)
+    adapter.controls_fail_with = WebView2UiaError("UIA tree unreadable")
+    _assert_unknown(_run(capsys, _click(postconditions=cond), adapter), "postcondition-unverified")
+
+    adapter = _FakeAdapter(0x100)
+    adapter.extra_controls.append(UiaControl("Button", "Stop", "stop", (5, 6, 7, 8), True, None))
+    _assert_unknown(_run(capsys, _click(postconditions=cond), adapter), "postcondition-unverified")
+
+
+def test_fill_uia_control_present_and_enabled_variants(capsys, fast_clock):
+    adapter = _FakeAdapter(0x100)
+    combined = [
+        {"control_value_equals": {"automation_id": "root", "text": r"C:\Temp\writs-e2e\writs"}},
+        {"control_present": {"automation_id": "root"}},
+    ]
+    assert (
+        _run(capsys, {**_fill(), "postconditions": combined}, adapter)[1]["decision"] == "approved"
+    )
+
+    missing = {**_fill(), "postconditions": [{"control_present": {"automation_id": "gone"}}]}
+    _assert_unknown(_run(capsys, missing, _FakeAdapter(0x100)), "postcondition-unverified")
+
+    disabled = _FakeAdapter(0x100)
+    disabled.stop_enabled = False
+    only_enabled = {**_click(), "postconditions": [{"control_present": {"automation_id": "stop"}}]}
+    assert _run(capsys, only_enabled, disabled)[1]["decision"] == "approved"
+
+    want_disabled = {
+        **_click(),
+        "postconditions": [{"control_present": {"automation_id": "stop", "enabled": False}}],
+    }
+    assert _run(capsys, want_disabled, disabled)[1]["decision"] == "approved"
+
+    reply, code = wj._check_postconditions(adapter, [{"env_equals": {"A": "B"}}])
+    assert code == EXIT_OUTCOME_UNKNOWN and reply["reason_code"] == "postcondition-unverified"
+
+
 @pytest.mark.parametrize(
     "payload",
     [
         {**_fill("x"), "postconditions": {"bad": 1}},
         {**_fill("x"), "postconditions": [{"kind": "frame_changed"}]},
         {**_fill("x"), "postconditions": [{"control_value_equals": {"automation_id": None}}]},
+        {**_fill("x"), "postconditions": [{"env_equals": {"MODE": "test"}}]},
+        {**_fill("x"), "postconditions": [{"control_present": {"automation_id": "root"}}] * 17},
         _click(postconditions=[{"control_value_equals": {"automation_id": "root", "text": "x"}}]),
+        _click(
+            postconditions=[{"env_equals": {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}}]
+        ),
+        _click(postconditions=[{"control_present": {"automation_id": ""}}]),
+        _click(postconditions=[{"control_present": {}}]),
+        _click(postconditions=[{"control_present": {"enabled": True}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "enabled": "yes"}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "enabled": 1}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "enabled": None}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "extra": 1}}]),
+        {
+            "op": "act",
+            "action": {"kind": "assert_env", "name": "A", "equals": "B"},
+            "postconditions": [{"control_present": {"automation_id": "stop"}}],
+        },
         _click(hwnd=True),
         _click(hwnd=0x999),
     ],

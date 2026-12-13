@@ -9,6 +9,7 @@ import ctypes
 import io
 import json
 import os
+import time
 from collections.abc import Callable, Mapping
 from ctypes import wintypes
 from typing import Any
@@ -18,6 +19,7 @@ from psoperator.perception.webview_uia import WebView2Uia, WebView2UiaError
 
 EXIT_FAILED = 1
 EXIT_OUTCOME_UNKNOWN = 3
+MAX_POSTCONDITIONS = 16
 
 
 def _class_of(hwnd: int, user32: Any = None) -> str:
@@ -70,11 +72,9 @@ def _validate_postconditions(raw: Any, kind: str) -> list[dict[str, Any]] | None
     """Return validated postconditions, or None if malformed/unsupported."""
     if raw is None:
         return []
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or len(raw) > MAX_POSTCONDITIONS:
         return None
-    if kind == "click_uia":
-        return [] if not raw else None
-    if kind not in ("fill_uia", "assert_env"):
+    if kind not in ("fill_uia", "click_uia", "assert_env"):
         return None
     for cond in raw:
         if not isinstance(cond, dict) or len(cond) != 1:
@@ -82,24 +82,75 @@ def _validate_postconditions(raw: Any, kind: str) -> list[dict[str, Any]] | None
         if set(cond) == {"env_equals"}:
             mapping = cond["env_equals"]
             if not (
-                isinstance(mapping, dict)
+                kind == "assert_env"
+                and isinstance(mapping, dict)
                 and mapping
                 and all(isinstance(k, str) and k and isinstance(v, str) for k, v in mapping.items())
             ):
                 return None
             continue
-        if kind != "fill_uia" or set(cond) != {"control_value_equals"}:
+        if kind == "assert_env":
             return None
-        c = cond["control_value_equals"]
-        if not isinstance(c, dict) or set(c) != {"automation_id", "text"}:
-            return None
-        if not (
-            isinstance(c["automation_id"], str)
-            and c["automation_id"]
-            and isinstance(c["text"], str)
-        ):
-            return None
+        if set(cond) == {"control_value_equals"} and kind == "fill_uia":
+            c = cond["control_value_equals"]
+            if not isinstance(c, dict) or set(c) != {"automation_id", "text"}:
+                return None
+            if not (
+                isinstance(c["automation_id"], str)
+                and c["automation_id"]
+                and isinstance(c["text"], str)
+            ):
+                return None
+            continue
+        if set(cond) == {"control_present"}:
+            c = cond["control_present"]
+            if not isinstance(c, dict) or not set(c) <= {"automation_id", "enabled"}:
+                return None
+            if not (
+                isinstance(c.get("automation_id"), str)
+                and c["automation_id"]
+                and ("enabled" not in c or type(c["enabled"]) is bool)
+            ):
+                return None
+            continue
+        return None
     return raw
+
+
+def _check_postconditions(
+    adapter: WebView2Uia, conds: list[dict[str, Any]], *, settle_timeout_s: float = 2.0
+) -> tuple[dict[str, Any], int] | None:
+    """Re-read state after a fill/click; None means verified, else exit 3."""
+    deadline = time.monotonic() + settle_timeout_s
+    for cond in conds:
+        if "control_value_equals" in cond:
+            check = cond["control_value_equals"]
+            try:
+                actual = adapter.read_value(check["automation_id"])
+            except Exception as exc:
+                return _unknown_reply("postcondition-unverified", str(exc))
+            if actual != check["text"]:
+                return _unknown_reply("postcondition-unverified")
+        elif "control_present" in cond:
+            check = cond["control_present"]
+            while True:
+                try:
+                    matches = adapter.controls(automation_id=check["automation_id"])
+                    matched = (
+                        len(matches) == 1
+                        and matches[0].automation_id == check["automation_id"]
+                        and ("enabled" not in check or matches[0].enabled == check["enabled"])
+                    )
+                except Exception as exc:
+                    return _unknown_reply("postcondition-unverified", str(exc))
+                if matched:
+                    break
+                if time.monotonic() >= deadline:
+                    return _unknown_reply("postcondition-unverified")
+                time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        else:
+            return _unknown_reply("postcondition-unverified", "unsupported postcondition")
+    return None
 
 
 def _failed_decision(reason_code: str, detail: str = "") -> tuple[dict[str, Any], int]:
@@ -207,17 +258,15 @@ def run_webview_journey_step(
             if not isinstance(text, str):
                 return _reply(*_failed_decision("invalid_fill_text"))
             adapter.fill(aid, text)
-            for cond in conds:
-                check = cond["control_value_equals"]
-                try:
-                    actual = adapter.read_value(check["automation_id"])
-                except Exception as exc:
-                    return _reply(*_unknown_reply("postcondition-unverified", str(exc)))
-                if actual != check["text"]:
-                    return _reply(*_unknown_reply("postcondition-unverified"))
+            unverified = _check_postconditions(adapter, conds)
+            if unverified is not None:
+                return _reply(*unverified)
             return _reply({"decision": "approved", "reason_code": "webview_uia_fill"})
         if kind == "click_uia":
             adapter.click(aid)
+            unverified = _check_postconditions(adapter, conds)
+            if unverified is not None:
+                return _reply(*unverified)
             return _reply({"decision": "approved", "reason_code": "webview_uia_invoke"})
         return _reply(*_failed_decision(f"unsupported_webview_action:{kind}"))
     except Exception as exc:
