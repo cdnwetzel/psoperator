@@ -20,8 +20,8 @@ EXIT_FAILED = 1
 EXIT_OUTCOME_UNKNOWN = 3
 
 
-def _class_of(hwnd: int) -> str:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+def _class_of(hwnd: int, user32: Any = None) -> str:
+    user32 = user32 if user32 is not None else ctypes.WinDLL("user32", use_last_error=True)
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     buf = ctypes.create_unicode_buffer(256)
     if not user32.GetClassNameW(hwnd, buf, 256):
@@ -42,11 +42,13 @@ def find_visible_window_by_class(class_name: str) -> int:
     )
 
     def _cb(hwnd, _lparam):
-        if (
-            _class_of(hwnd) == class_name
-            and user32.IsWindowVisible(hwnd)
-            and not user32.GetWindow(hwnd, 4)
-        ):
+        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):
+            return True
+        try:
+            cls = _class_of(hwnd, user32)
+        except WebView2UiaError:
+            return True  # transient/closing window: skip, never abort EnumWindows
+        if cls == class_name:
             found.append(int(hwnd or 0))
         return True
 
@@ -124,6 +126,8 @@ def run_webview_journey_step(
         return _reply({"error": "request must be a JSON object"}, EXIT_FAILED)
 
     try:
+        if not window_class:
+            raise WebView2UiaError("window class must be non-empty")
         if hwnd is not None and class_reader(hwnd) != window_class:
             raise WebView2UiaError(f"hwnd class does not match {window_class!r}")
         target_hwnd = hwnd if hwnd is not None else find_visible_window_by_class(window_class)
@@ -134,16 +138,7 @@ def run_webview_journey_step(
     op = payload.get("op")
     if op == "observe":
         try:
-            controls = [
-                {
-                    "automation_id": c.automation_id,
-                    "control_type": c.control_type,
-                    "name": c.name,
-                    "value": c.value,
-                    "enabled": c.enabled,
-                }
-                for c in adapter.controls()
-            ]
+            controls = [vars(c) for c in adapter.controls()]
             frame = capture_factory().grab()
             buf = io.BytesIO()
             frame.image.save(buf, format="PNG")

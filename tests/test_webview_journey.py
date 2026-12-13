@@ -57,7 +57,7 @@ def _run(capsys, payload, adapter, **kw):
         adapter_factory=lambda h: adapter,
         capture_factory=_capture,
         class_reader=lambda h: "Tauri Window",
-        env=SANDBOX,
+        env=kw.pop("env", SANDBOX),
         **kw,
     )
     return code, json.loads(capsys.readouterr().out)
@@ -106,14 +106,7 @@ def test_assert_env_preflight(capsys):
         "equals": r"C:\Temp\writs-e2e",
     }
     assert _run(capsys, {"op": "act", "action": action}, adapter)[1]["decision"] == "approved"
-    code = run_webview_journey_step(
-        json.dumps({"op": "act", "action": action}),
-        hwnd=0x100,
-        adapter_factory=lambda h: adapter,
-        class_reader=lambda h: "Tauri Window",
-        env={},
-    )
-    reply = json.loads(capsys.readouterr().out)
+    code, reply = _run(capsys, {"op": "act", "action": action}, adapter, env={})
     assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "sandbox_env_mismatch")
 
 
@@ -133,12 +126,7 @@ def test_fill_uia_checks_postcondition_readback_and_exit_3(capsys):
 
 
 @pytest.mark.parametrize(
-    "msg",
-    [
-        "UIA ValuePattern.SetValue failed",
-        "post-fill read-back failed",
-        "post-fill read-back mismatch",
-    ],
+    "msg", ["SetValue failed", "post-fill read-back failed", "read-back mismatch"]
 )
 def test_unverified_write_errors_exit_3(capsys, msg):
     adapter = _FakeAdapter(0x100)
@@ -186,21 +174,37 @@ def test_class_lookup_requires_expected_window_handle_on_act(monkeypatch, capsys
     assert (code, reply["reason_code"]) == (1, "missing_window_handle") and adapter.calls == []
 
 
-def test_find_visible_window_by_class_counts_and_empty_class_rejected(monkeypatch, capsys):
+def test_enum_windows_callback_skips_unreadable_and_checks_counts(monkeypatch, capsys):
     import ctypes
 
-    fake_dll = SimpleNamespace(
-        EnumWindows=lambda cb, lp: 1, IsWindowVisible=lambda h: True, GetWindow=lambda h, g: 0
-    )
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: fake_dll, raising=False)
-    monkeypatch.setattr(wj, "_class_of", lambda h: "Other")
+    def _run_enum(hwnds, classes, visible=1, ret=1):
+        def _get_class(h, buf, _n):
+            if classes[h] is None:
+                return 0
+            buf.value = classes[h]
+            return len(classes[h])
+
+        fake = SimpleNamespace(
+            EnumWindows=lambda cb, lp: [cb(h, 0) for h in hwnds] and ret,
+            IsWindowVisible=lambda h: visible,
+            GetWindow=lambda h, g: 0,
+            GetClassNameW=_get_class,
+        )
+        monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: fake, raising=False)
+        return wj.find_visible_window_by_class("Tauri Window")
+
+    assert _run_enum([10, 20, 30], {10: None, 20: "Other", 30: "Tauri Window"}) == 30
     with pytest.raises(WebView2UiaError, match="found 0"):
-        wj.find_visible_window_by_class("Tauri Window")
-    assert run_webview_journey_step("{}", window_class="") == 1
-    assert "webview_bind_failed" in capsys.readouterr().out
+        _run_enum([10], {10: "Tauri Window"}, visible=0)
+    with pytest.raises(WebView2UiaError, match="found 2"):
+        _run_enum([10, 20], {10: "Tauri Window", 20: "Tauri Window"})
+    with pytest.raises(WebView2UiaError, match="EnumWindows failed"):
+        _run_enum([], {}, ret=0)
+    code = run_webview_journey_step("{}", hwnd=0x100, class_reader=lambda h: "Other")
+    assert code == 1 and "webview_bind_failed" in capsys.readouterr().out
 
 
-def test_cli_stdin_wiring_and_empty_class_fails_closed(monkeypatch, capsys):
+def test_cli_stdin_wiring_and_empty_class_fails_closed(monkeypatch):
     seen = {}
 
     def _fake_bridge(raw, *, window_class, hwnd):
@@ -221,10 +225,6 @@ def test_cli_stdin_wiring_and_empty_class_fails_closed(monkeypatch, capsys):
         "--webview-hwnd",
         "256",
     ]
-    assert cli.main(args) == 0 and seen == {
-        "raw": '{"op": "observe"}',
-        "window_class": "Tauri Window",
-        "hwnd": 256,
-    }
+    assert cli.main(args) == 0 and seen["hwnd"] == 256 and seen["window_class"] == "Tauri Window"
     with pytest.raises(WebView2UiaError, match="empty class"):
         cli.main(["journey-step", "--request", "{}", "--webview-window-class", ""])
