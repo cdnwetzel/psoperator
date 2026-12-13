@@ -21,13 +21,20 @@ SANDBOX = {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}
 class _FakeAdapter:
     def __init__(self, hwnd):
         self.hwnd, self.values, self.calls = hwnd, {"root": r"C:\example\old"}, []
-        self.fail_with = self.read_fail_with = None
+        self.fail_with = self.read_fail_with = self.controls_fail_with = None
+        self.stop_enabled = True
 
-    def controls(self):
-        return [
-            UiaControl("Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"]),
-            UiaControl("Button", "Go", "go", (5, 6, 7, 8), True, None),
-        ]
+    def controls(self, *, automation_id=None):
+        if self.controls_fail_with:
+            raise self.controls_fail_with
+        controls = [UiaControl("Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"])]
+        if ("click", "go") in self.calls:
+            controls.append(
+                UiaControl("Button", "Stop", "stop", (5, 6, 7, 8), self.stop_enabled, None)
+            )
+        else:
+            controls.append(UiaControl("Button", "Go", "go", (5, 6, 7, 8), True, None))
+        return [c for c in controls if automation_id is None or c.automation_id == automation_id]
 
     def fill(self, aid, text):
         self.calls.append(("fill", aid, text))
@@ -154,6 +161,27 @@ def test_click_invoke_failure_is_outcome_unknown_and_focus_loss_is_refused(capsy
     _assert_unknown(_run(capsys, _click(), adapter), "webview_uia_unverified")
 
 
+def test_click_uia_control_present_postcondition(capsys):
+    adapter = _FakeAdapter(0x100)
+    cond = [{"control_present": {"automation_id": "stop", "enabled": True}}]
+    code, reply = _run(capsys, _click(postconditions=cond), adapter)
+    assert code == 0 and reply["decision"] == "approved"
+    assert adapter.calls == [("click", "go")]
+
+    adapter = _FakeAdapter(0x100)
+    gone = [{"control_present": {"automation_id": "go", "enabled": True}}]
+    _assert_unknown(_run(capsys, _click(postconditions=gone), adapter), "postcondition-unverified")
+    assert adapter.calls == [("click", "go")]
+
+    adapter = _FakeAdapter(0x100)
+    adapter.stop_enabled = False
+    _assert_unknown(_run(capsys, _click(postconditions=cond), adapter), "postcondition-unverified")
+
+    adapter = _FakeAdapter(0x100)
+    adapter.controls_fail_with = WebView2UiaError("UIA tree unreadable")
+    _assert_unknown(_run(capsys, _click(postconditions=cond), adapter), "postcondition-unverified")
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -161,6 +189,12 @@ def test_click_invoke_failure_is_outcome_unknown_and_focus_loss_is_refused(capsy
         {**_fill("x"), "postconditions": [{"kind": "frame_changed"}]},
         {**_fill("x"), "postconditions": [{"control_value_equals": {"automation_id": None}}]},
         _click(postconditions=[{"control_value_equals": {"automation_id": "root", "text": "x"}}]),
+        _click(
+            postconditions=[{"env_equals": {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}}]
+        ),
+        _click(postconditions=[{"control_present": {"automation_id": ""}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "enabled": "yes"}}]),
+        _click(postconditions=[{"control_present": {"automation_id": "stop", "extra": 1}}]),
         _click(hwnd=True),
         _click(hwnd=0x999),
     ],
