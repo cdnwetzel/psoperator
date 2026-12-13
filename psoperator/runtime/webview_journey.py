@@ -19,6 +19,7 @@ from psoperator.perception.webview_uia import WebView2Uia, WebView2UiaError
 
 EXIT_FAILED = 1
 EXIT_OUTCOME_UNKNOWN = 3
+MAX_POSTCONDITIONS = 16
 
 
 def _class_of(hwnd: int, user32: Any = None) -> str:
@@ -71,7 +72,7 @@ def _validate_postconditions(raw: Any, kind: str) -> list[dict[str, Any]] | None
     """Return validated postconditions, or None if malformed/unsupported."""
     if raw is None:
         return []
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or len(raw) > MAX_POSTCONDITIONS:
         return None
     if kind not in ("fill_uia", "click_uia", "assert_env"):
         return None
@@ -120,6 +121,7 @@ def _check_postconditions(
     adapter: WebView2Uia, conds: list[dict[str, Any]], *, settle_timeout_s: float = 2.0
 ) -> tuple[dict[str, Any], int] | None:
     """Re-read state after a fill/click; None means verified, else exit 3."""
+    deadline = time.monotonic() + settle_timeout_s
     for cond in conds:
         if "control_value_equals" in cond:
             check = cond["control_value_equals"]
@@ -131,21 +133,23 @@ def _check_postconditions(
                 return _unknown_reply("postcondition-unverified")
         elif "control_present" in cond:
             check = cond["control_present"]
-            deadline = time.monotonic() + settle_timeout_s
             while True:
                 try:
                     matches = adapter.controls(automation_id=check["automation_id"])
+                    matched = (
+                        len(matches) == 1
+                        and matches[0].automation_id == check["automation_id"]
+                        and ("enabled" not in check or matches[0].enabled == check["enabled"])
+                    )
                 except Exception as exc:
                     return _unknown_reply("postcondition-unverified", str(exc))
-                if (
-                    len(matches) == 1
-                    and matches[0].automation_id == check["automation_id"]
-                    and ("enabled" not in check or matches[0].enabled == check["enabled"])
-                ):
+                if matched:
                     break
                 if time.monotonic() >= deadline:
                     return _unknown_reply("postcondition-unverified")
                 time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        else:
+            return _unknown_reply("postcondition-unverified", "unsupported postcondition")
     return None
 
 
