@@ -25,8 +25,12 @@ MAX_FILL_CHARS = 10_000
 
 
 class WebView2UiaError(RuntimeError):
-    """The bound window or control could not be verified, or a write could not
-    be confirmed (after a write begins, the outcome may be unverified)."""
+    """Verification or write failure. ``unverified=True`` means a COM write may
+    already have landed and the caller must treat the outcome as unknown."""
+
+    def __init__(self, message: str = "", *, unverified: bool = False) -> None:
+        super().__init__(message)
+        self.unverified = unverified
 
 
 @dataclass(frozen=True)
@@ -152,7 +156,10 @@ class WebView2Uia:
 
     def _root(self) -> Any:
         self._verify_instance()
-        return self._root_factory(self._main_hwnd)
+        try:
+            return self._root_factory(self._main_hwnd)
+        except Exception as exc:
+            raise WebView2UiaError("UIA root could not be opened") from exc
 
     def _matches(
         self, *, automation_id: str | None = None, control_type: str | None = None
@@ -227,10 +234,18 @@ class WebView2Uia:
             value_pattern.SetValue(text)
         except Exception as exc:
             raise WebView2UiaError(
-                f"UIA ValuePattern.SetValue failed on {automation_id!r}"
+                f"UIA ValuePattern.SetValue failed on {automation_id!r}", unverified=True
             ) from exc
-        if self.read_value(automation_id) != text:
-            raise WebView2UiaError(f"post-fill read-back mismatch on {automation_id!r}")
+        try:
+            read_back = self.read_value(automation_id)
+        except Exception as exc:
+            raise WebView2UiaError(
+                f"post-fill read-back failed on {automation_id!r}", unverified=True
+            ) from exc
+        if read_back != text:
+            raise WebView2UiaError(
+                f"post-fill read-back mismatch on {automation_id!r}", unverified=True
+            )
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
     def click(self, automation_id: str) -> None:
@@ -242,4 +257,6 @@ class WebView2Uia:
         try:
             invoke_pattern.Invoke()
         except Exception as exc:
-            raise WebView2UiaError(f"UIA InvokePattern.Invoke failed on {automation_id!r}") from exc
+            raise WebView2UiaError(
+                f"UIA InvokePattern.Invoke failed on {automation_id!r}", unverified=True
+            ) from exc

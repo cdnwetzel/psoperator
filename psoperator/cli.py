@@ -405,7 +405,11 @@ def _run_journey_step(
 
         raw = sys.stdin.read() if raw_request == "-" else raw_request
         return run_webview_journey_step(
-            raw, window_class=webview_window_class or "Tauri Window", hwnd=webview_hwnd
+            raw,
+            window_class=webview_window_class
+            if webview_window_class is not None
+            else "Tauri Window",
+            hwnd=webview_hwnd,
         )
     import base64
 
