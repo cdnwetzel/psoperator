@@ -108,6 +108,10 @@ def _parser() -> argparse.ArgumentParser:
         required=True,
         help='JSON request: {"op":"observe"} or {"op":"act","action":{...}} (or "-" for stdin)',
     )
+    step.add_argument(
+        "--webview-window-class", help="drive a WebView2 window class via WebView2Uia"
+    )
+    step.add_argument("--webview-hwnd", type=int, help="pin an explicit WebView2 HWND")
     return parser
 
 
@@ -388,8 +392,21 @@ def _run_agent_task(
     return result.exit_code
 
 
-def _run_journey_step(config: PSOperatorConfig, raw_request: str) -> int:
+def _run_journey_step(
+    config: PSOperatorConfig,
+    raw_request: str,
+    *,
+    webview_window_class: str | None = None,
+    webview_hwnd: int | None = None,
+) -> int:
     """Single-step bridge for ``dx verify-gui --journey`` (surface=windows_uia)."""
+    if webview_window_class is not None or webview_hwnd is not None:
+        from psoperator.runtime.webview_journey import run_webview_journey_step
+
+        raw = sys.stdin.read() if raw_request == "-" else raw_request
+        return run_webview_journey_step(
+            raw, window_class=webview_window_class or "Tauri Window", hwnd=webview_hwnd
+        )
     import base64
 
     from psoperator.common.ipc import IPCError
@@ -611,5 +628,10 @@ def main(argv: list[str] | None = None) -> int:
             config, args.goal, args.max_steps, args.llm, args.json, postconditions
         )
     if args.command == "journey-step":
-        return _run_journey_step(config, args.request)
+        return _run_journey_step(
+            config,
+            args.request,
+            webview_window_class=args.webview_window_class,
+            webview_hwnd=args.webview_hwnd,
+        )
     raise AssertionError(f"unhandled command {args.command}")
