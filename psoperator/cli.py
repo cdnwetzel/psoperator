@@ -554,6 +554,8 @@ def _run_journey_step(
                     "before_frame_hash": reply["decision"].get("before_frame_hash"),
                     "after_frame_hash": reply["decision"].get("after_frame_hash"),
                     "postcondition_result": reply["decision"].get("postcondition_result"),
+                    "audit_seq": reply["decision"].get("audit_seq"),
+                    "audit_hash": reply["decision"].get("audit_hash"),
                 }
             )
         )

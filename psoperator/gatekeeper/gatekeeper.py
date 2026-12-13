@@ -233,6 +233,8 @@ class Decision:
     outcome: str = ""
     after_frame_hash: str | None = None
     postcondition_result: str = ""
+    audit_seq: int | None = None
+    audit_hash: str = ""
 
     @property
     def approved(self) -> bool:
@@ -954,7 +956,7 @@ class Gatekeeper:
             }
             audited = audit_reason or kind.value
             frame_hash = _guarded(lambda: audited_hash(frame.sha256)) or "<invalid>"
-        self._audit.append(
+        audit_entry = self._audit.append(
             frame_id=frame_id,
             frame_hash=frame_hash,
             action=entry,
@@ -974,4 +976,4 @@ class Gatekeeper:
             ),
             execution_result="" if text_free else outcome,
         )
-        return d
+        return replace(d, audit_seq=int(audit_entry["seq"]), audit_hash=str(audit_entry["hash"]))
