@@ -289,7 +289,14 @@ def test_gatekeeper_service_browser_post_observer_and_audit_redaction(tmp_path):
     }
     resp2 = service.handle(bad)
     assert resp2["ok"] is False and "browser_cdp_port" in resp2["error"] and calls == []
-    wrong_port = {**bad, "browser_cdp_port": 9333}
+    el3 = snap.elements[0].model_copy(update={"frame_id": 3})
+    snap3 = snap.model_copy(update={"frame_id": 3, "elements": (el3,)})
+    env3 = SnapshotSigner(KEY, observer_epoch=EPOCH).sign(snap3, issued_at=now)
+    wrong_port = {
+        "action": {"action": "click", "frame_id": 3, "target_element_id": "browser-0"},
+        "attestation": env3.model_dump(mode="json"),
+        "browser_cdp_port": 9333,
+    }
     resp3 = service.handle(wrong_port)
     assert resp3["ok"] is False and "browser_cdp_port" in resp3["error"] and calls == []
 
