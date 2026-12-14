@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import json
+import time
+
 import pytest
 
-from psoperator.common.attestation import AttestationKey
+from psoperator import cli
+from psoperator.common.attestation import AttestationKey, AttestationKeyring, SnapshotSigner
+from psoperator.common.schema import PerceptionSnapshot, UIElementRef
+from psoperator.config import load_config
+from psoperator.gatekeeper.attestation_gate import AttestationGate
 from psoperator.gatekeeper.browser_executor import BrowserCdpExecutor
+from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.risk import ActionContext, RiskTier, classify
 from psoperator.perception.browser_dom import EXTRACT_DOM_SCRIPT, LOCATOR_JS
+from psoperator.perception.capture import Frame
 from psoperator.runtime.actions import Action, ActionKind
+from psoperator.runtime.freshness import FreshnessTracker
+from psoperator.services.executor import build_executor
+from psoperator.services.gatekeeper import GatekeeperService
 
 EPOCH = "e" * 64
 KEY = AttestationKey("observer-v1", b"s" * 32)
@@ -167,3 +179,136 @@ def test_executor_service_accepts_gatekeeper_label_after_hmac(private):
             ).tier
             is RiskTier.T3_DESTRUCTIVE
         )
+
+
+def test_planner_cannot_forge_expected_label(monkeypatch, capsys):
+    now = time.time()
+    frame = Frame.from_image(2, __import__("PIL.Image", fromlist=["Image"]).new("RGB", (20, 10)))
+    snap = PerceptionSnapshot(
+        frame_id=2, captured_at=now, frame_hash=frame.sha256, screen_size=(20, 10)
+    )
+    env = SnapshotSigner(KEY, observer_epoch=EPOCH).sign(snap, issued_at=now)
+
+    class _Obs:
+        def __init__(self, *a, **k):
+            pass
+
+        def observe(self, **k):
+            return env
+
+    monkeypatch.setattr("psoperator.cli.ObserverClient", _Obs)
+    monkeypatch.setattr(
+        "psoperator.runtime.service_loop._send_and_recv",
+        lambda *a: pytest.fail("gatekeeper called"),
+    )
+    req = json.dumps(
+        {
+            "op": "act",
+            "expected_frame_id": 1,
+            "expected_frame_hash": frame.sha256,
+            "action": {
+                "kind": "click",
+                "target_element_id": "browser-0",
+                "expected_label": "button: Delete",
+            },
+        }
+    )
+    assert cli.main(["journey-step", "--request", req, "--browser-cdp-port", "9222"]) == 1
+    assert "expected_label" in capsys.readouterr().out
+
+
+def test_build_executor_browser_cdp_requires_port():
+    with pytest.raises(ValueError):
+        build_executor("browser-cdp", port="auto", baudrate=None)
+    ex = build_executor("browser-cdp", port="auto", baudrate=None, browser_cdp_port=9222)
+    assert isinstance(ex, BrowserCdpExecutor)
+
+
+def test_gatekeeper_service_browser_post_observer_and_audit_redaction(tmp_path):
+    now = time.time()
+    signer = SnapshotSigner(KEY, observer_epoch=EPOCH)
+    pre_frame = Frame.from_image(
+        1, __import__("PIL.Image", fromlist=["Image"]).new("RGB", (80, 60))
+    )
+    snap = PerceptionSnapshot(
+        frame_id=1,
+        captured_at=now,
+        frame_hash=pre_frame.sha256,
+        screen_size=(80, 60),
+        elements=(
+            UIElementRef(
+                element_id="browser-0",
+                frame_id=1,
+                label="textbox: Case number",
+                bbox=(1, 1, 10, 10),
+                control_type="textbox",
+                source="a11y",
+            ),
+        ),
+    )
+    env = signer.sign(snap, issued_at=now)
+    calls = []
+
+    class _Deny:
+        name = "deny"
+
+        def request(self, req, timeout_s=120.0):
+            return False
+
+    cfg = load_config(audit_log_path=tmp_path / "audit.jsonl", kill_switch_path=tmp_path / "STOP")
+    gk = Gatekeeper(cfg, FreshnessTracker(), _Deny(), post_observer=None)
+    service = GatekeeperService(
+        gk,
+        gk._freshness,
+        AttestationGate(AttestationKeyring([KEY]), expected_epoch=EPOCH, clock=lambda: now),
+        browser_observer=lambda port: calls.append(port) or snap,
+        browser_port=9222,
+    )
+    req = {
+        "action": {
+            "action": "type",
+            "frame_id": 1,
+            "target_element_id": "browser-0",
+            "text": "secret",
+        },
+        "attestation": env.model_dump(mode="json"),
+        "browser_cdp_port": 9222,
+    }
+    resp = service.handle(req)
+    assert resp["ok"] and resp["decision"]["risk_tier"] == 2
+    assert (
+        "secret" not in json.dumps(resp) and "secret" not in (tmp_path / "audit.jsonl").read_text()
+    )
+    # Without browser_cdp_port, a browser target is refused before execution.
+    el2 = snap.elements[0].model_copy(update={"frame_id": 2})
+    snap2 = snap.model_copy(update={"frame_id": 2, "elements": (el2,)})
+    env2 = SnapshotSigner(KEY, observer_epoch=EPOCH).sign(snap2, issued_at=now)
+    bad = {
+        "action": {"action": "click", "frame_id": 2, "target_element_id": "browser-0"},
+        "attestation": env2.model_dump(mode="json"),
+    }
+    resp2 = service.handle(bad)
+    assert resp2["ok"] is False and "browser_cdp_port" in resp2["error"] and calls == []
+
+
+def test_cli_run_executor_browser_cdp_guards(monkeypatch, tmp_path):
+    monkeypatch.setenv("PSOPERATOR_IPC_SECRET_PATH", str(tmp_path / "ipc.secret"))
+    assert cli.main(["executor", "--backend", "browser-cdp"]) == 2
+    assert (
+        cli.main(
+            [
+                "executor",
+                "--backend",
+                "browser-cdp",
+                "--browser-cdp-port",
+                "9222",
+                "--focus-hwnd",
+                "5",
+            ]
+        )
+        == 2
+    )
+    seen = {}
+    monkeypatch.setattr(cli, "serve_executor", lambda *a, **k: seen.update(args=a))
+    assert cli.main(["executor", "--backend", "browser-cdp", "--browser-cdp-port", "9222"]) == 0
+    assert seen["args"][2].name == "browser-cdp"
