@@ -124,3 +124,51 @@ def test_attach_refuses_redirect_status_and_non_loopback_cdp_port():
             LoopbackCdp.attach(srv.server_address[1], timeout_s=2.0)
     finally:
         srv.shutdown()
+
+
+def test_attach_200_ok_and_ipv6_host_header():
+    def _ws_server(srv):
+        conn, _ = srv.accept()
+        req = conn.recv(4096).decode()
+        assert "Host: [::1]:" in req.splitlines()[1]
+        key = _key_of(req)
+        conn.sendall(_handshake(_accept_for(key)))
+        conn.close()
+        srv.close()
+
+    ws_port, _, _ = _serve_once(_ws_server)
+
+    class _Targets(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps(
+                [
+                    {
+                        "type": "page",
+                        "url": "https://portal.example/",
+                        "webSocketDebuggerUrl": f"ws://[::1]:{ws_port}/devtools/page/1",
+                    }
+                ]
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    http_srv = http.server.HTTPServer(("127.0.0.1", 0), _Targets)
+    t = threading.Thread(target=http_srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cdp = LoopbackCdp.attach(http_srv.server_address[1], timeout_s=3.0)
+        assert cdp.target_url == "https://portal.example/"
+        cdp.close()
+    finally:
+        http_srv.shutdown()
+    for bad_timeout in (0, -1, float("nan"), True):
+        with pytest.raises(CdpError):
+            LoopbackCdp(f"ws://127.0.0.1:{ws_port}/devtools/page/1", timeout_s=bad_timeout)
+    with pytest.raises(CdpError):
+        LoopbackCdp("ws://127.0.0.1:99999/devtools/page/1")

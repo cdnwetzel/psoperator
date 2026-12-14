@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import ipaddress
 import json
+import math
 import os
 import socket
 import struct
@@ -28,9 +29,19 @@ class CdpError(RuntimeError):
 
 def _check_time(deadline: float) -> float:
     remaining = deadline - time.monotonic()
-    if remaining <= 0:
+    if remaining <= 0 or not math.isfinite(remaining):
         raise CdpError("CDP operation exceeded its absolute deadline")
     return remaining
+
+
+def _check_timeout(timeout_s: float) -> None:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s <= 0
+    ):
+        raise CdpError("timeout_s must be a positive finite number")
 
 
 def _encode_frame(payload: bytes) -> bytes:
@@ -49,11 +60,18 @@ class LoopbackCdp:
     """One attached loopback Chrome page target with bounded JSON calls."""
 
     def __init__(self, ws_url: str, timeout_s: float = 10.0, *, target_url: str = "") -> None:
+        _check_timeout(timeout_s)
         parsed = urlparse(ws_url)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise CdpError(f"invalid CDP websocket port in {ws_url!r}") from exc
         if (
             parsed.scheme != "ws"
             or parsed.hostname not in _LOOPBACK_HOSTS
-            or not parsed.port
+            or port is None
+            or parsed.username is not None
+            or parsed.password is not None
             or parsed.query
             or parsed.fragment
             or not parsed.path.startswith("/")
@@ -61,20 +79,21 @@ class LoopbackCdp:
         ):
             raise CdpError(f"refusing non-loopback or malformed CDP websocket URL: {ws_url!r}")
         try:
-            infos = socket.getaddrinfo(parsed.hostname, parsed.port, type=socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
             if not infos or any(not ipaddress.ip_address(i[4][0]).is_loopback for i in infos):
                 raise CdpError("CDP hostname did not resolve exclusively to loopback")
         except socket.gaierror as exc:
             raise CdpError(f"cannot resolve CDP host {parsed.hostname!r}") from exc
         deadline = time.monotonic() + timeout_s
-        self._timeout_s, self._next_id, self._buffer = timeout_s, 1, b""
+        self._timeout_s, self._next_id, self._buffer = timeout_s, 1, bytearray()
         self.target_url = target_url
-        sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout_s)
+        sock = self._connect(infos, deadline)
         self._sock = sock
         try:
             key = base64.b64encode(os.urandom(16)).decode("ascii")
+            host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
             req = (
-                f"GET {parsed.path} HTTP/1.1\r\nHost: {parsed.hostname}:{parsed.port}\r\n"
+                f"GET {parsed.path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
                 f"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                 "Sec-WebSocket-Version: 13\r\n\r\n"
             ).encode("ascii")
@@ -89,7 +108,8 @@ class LoopbackCdp:
                 resp.extend(chunk)
                 if len(resp) > _MAX_HANDSHAKE_BYTES:
                     raise CdpError("CDP handshake exceeded 64 KiB")
-            head, self._buffer = bytes(resp).split(b"\r\n\r\n", 1)
+            head, tail = bytes(resp).split(b"\r\n\r\n", 1)
+            self._buffer.extend(tail)
             lines = head.decode("ascii").split("\r\n")
             if not lines[0].startswith("HTTP/1.1 101 "):
                 raise CdpError("CDP websocket upgrade refused")
@@ -100,30 +120,54 @@ class LoopbackCdp:
                 for k, v in [line.split(":", 1)]
             }
             accept = base64.b64encode(hashlib.sha1((key + _GUID).encode()).digest()).decode()
+            conn_tokens = [t.strip().lower() for t in headers.get("connection", "").split(",")]
             if (
                 headers.get("sec-websocket-accept") != accept
                 or headers.get("upgrade", "").lower() != "websocket"
-                or "upgrade" not in headers.get("connection", "").lower()
+                or "upgrade" not in conn_tokens
             ):
                 raise CdpError("CDP websocket upgrade headers invalid")
-        except Exception:
+        except CdpError:
             sock.close()
             raise
+        except (OSError, UnicodeDecodeError) as exc:
+            sock.close()
+            raise CdpError(f"CDP websocket handshake failed: {exc}") from exc
+
+    @staticmethod
+    def _connect(infos: list[Any], deadline: float) -> socket.socket:
+        last_error: OSError | None = None
+        for family, socktype, proto, _, sockaddr in infos:
+            try:
+                sock = socket.socket(family, socktype, proto)
+                try:
+                    sock.settimeout(_check_time(deadline))
+                    sock.connect(sockaddr)
+                    return sock
+                except Exception:
+                    sock.close()
+                    raise
+            except OSError as exc:
+                last_error = exc
+        raise CdpError(f"CDP connection failed: {last_error}")
 
     @classmethod
     def attach(cls, port: int, timeout_s: float = 10.0) -> LoopbackCdp:
         if type(port) is not int or not 1 <= port <= 65535:
             raise CdpError("CDP port must be an integer in 1..65535")
+        _check_timeout(timeout_s)
         deadline = time.monotonic() + timeout_s
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout_s)
         try:
-            conn.request("GET", "/json/list", headers={"Connection": "close"})
+            conn.request("GET", "/json/list")
             resp = conn.getresponse()
             if resp.status != 200:
                 raise CdpError(f"CDP /json/list returned HTTP {resp.status}")
             raw = bytearray()
             while True:
-                conn.sock.settimeout(_check_time(deadline))
+                raw_sock = getattr(getattr(resp.fp, "raw", None), "_sock", None)
+                if raw_sock is not None:
+                    raw_sock.settimeout(_check_time(deadline))
                 chunk = resp.read1(65536)
                 if not chunk:
                     break
@@ -131,6 +175,8 @@ class LoopbackCdp:
                 if len(raw) > _MAX_TARGET_LIST_BYTES:
                     raise CdpError("CDP target list exceeded 1 MiB cap")
             targets = json.loads(bytes(raw).decode("utf-8"))
+        except CdpError:
+            raise
         except (OSError, http.client.HTTPException, ValueError) as exc:
             raise CdpError(f"cannot list CDP targets on port {port}: {exc}") from exc
         finally:
@@ -146,7 +192,7 @@ class LoopbackCdp:
             raise CdpError(f"no attachable page target on port {port}")
         return cls(
             str(pages[0]["webSocketDebuggerUrl"]),
-            timeout_s,
+            _check_time(deadline),
             target_url=str(pages[0].get("url") or ""),
         )
 
@@ -161,20 +207,29 @@ class LoopbackCdp:
                 raise CdpError(f"CDP recv failed: {exc}") from exc
             if not chunk:
                 raise CdpError("CDP websocket closed mid-frame")
-            self._buffer += chunk
-        out, self._buffer = self._buffer[:n], self._buffer[n:]
+            self._buffer.extend(chunk)
+        out = bytes(self._buffer[:n])
+        del self._buffer[:n]
         return out
 
     def _decode_frame(self, deadline: float) -> tuple[int, bytes]:
         b1, b2 = self._recv_exact(2, deadline)
-        if b2 & 0x80 or not (b1 & 0x80) or (b1 & 0x0F) == 0x0:
-            raise CdpError("masked, fragmented, or continuation server frame refused")
+        opcode = b1 & 0x0F
+        if (
+            b2 & 0x80
+            or (b1 & 0x70)
+            or (opcode not in (0x1, 0x8, 0x9, 0xA))
+            or (opcode != 0x1 and not (b1 & 0x80))
+        ):
+            raise CdpError("masked, fragmented, RSV, or continuation server frame refused")
         length = b2 & 0x7F
         if length == 126:
             (length,) = struct.unpack("!H", self._recv_exact(2, deadline))
         elif length == 127:
             (length,) = struct.unpack("!Q", self._recv_exact(8, deadline))
-        return b1 & 0x0F, self._recv_exact(length, deadline) if length else b""
+        if opcode != 0x1 and length > 125:
+            raise CdpError("oversized control frame refused")
+        return opcode, self._recv_exact(length, deadline) if length else b""
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         msg_id = self._next_id
@@ -210,7 +265,10 @@ class LoopbackCdp:
         result = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True})
         if "exceptionDetails" in result:
             raise CdpError(f"page script raised: {result['exceptionDetails']}")
-        return (result.get("result") or {}).get("value")
+        remote = result.get("result")
+        if remote is not None and not isinstance(remote, dict):
+            raise CdpError("CDP Runtime.evaluate returned a non-object result")
+        return (remote or {}).get("value")
 
     def close(self) -> None:
         self._sock.close()
