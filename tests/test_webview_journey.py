@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
 from psoperator import cli
 from psoperator.common.attestation import AttestationKey, SnapshotSigner
-from psoperator.common.schema import PerceptionSnapshot, UIElementRef
+from psoperator.common.schema import AttestedSnapshot, PerceptionSnapshot, UIElementRef
 from psoperator.config import load_config
+from psoperator.perception.capture import Frame
 from psoperator.perception.webview_uia import UiaControl, WebView2UiaError
 from psoperator.runtime import webview_journey as wj
 from psoperator.runtime.webview_journey import EXIT_OUTCOME_UNKNOWN, run_webview_journey_step
@@ -56,21 +59,24 @@ class _FakeAdapter:
         self.calls.append(("click", aid))
 
 
-def _attestation(frame_id=7, frame_hash=FRAME_HASH):
-    el = UIElementRef(
-        element_id="webview-go",
-        frame_id=frame_id,
-        label="Go",
-        bbox=(5, 6, 3, 2),
-        control_type="Button",
-        source="a11y",
+def _attestation(frame_id=8, frame_hash=FRAME_HASH):
+    els = tuple(
+        UIElementRef(
+            element_id=f"webview-{aid}",
+            frame_id=frame_id,
+            label=label,
+            bbox=(5, 6, 3, 2),
+            control_type=ctype,
+            source="a11y",
+        )
+        for aid, label, ctype in (("go", "Go", "Button"), ("root", "Folder", "Edit"))
     )
     snap = PerceptionSnapshot(
         frame_id=frame_id,
         captured_at=1000.0 + frame_id,
         frame_hash=frame_hash,
         screen_size=(20, 10),
-        elements=(el,),
+        elements=els,
     )
     return SnapshotSigner(KEY, observer_epoch="e" * 64).sign(snap, issued_at=1001.0 + frame_id)
 
@@ -153,7 +159,7 @@ def _assert_unknown(result, reason):
 def test_observe_returns_controls_and_frame_hash(capsys):
     code, reply = _run(capsys, {"op": "observe"}, _FakeAdapter(0x100))
     assert (
-        code == 0 and reply["state"]["frame_id"] == 7 and reply["state"]["window_handle"] == 0x100
+        code == 0 and reply["state"]["frame_id"] == 8 and reply["state"]["window_handle"] == 0x100
     )
     assert [c["automation_id"] for c in reply["state"]["controls"]] == ["root", "go"]
     assert reply["observer"] == {"frame_hash": FRAME_HASH, "key_id": "observer-v1"}
@@ -189,7 +195,7 @@ def test_fill_routes_through_gatekeeper_and_checks_postcondition_readback(capsys
     assert adapter.calls == [] and adapter.values["root"] == r"C:\Temp\writs-e2e\writs"
     assert sent[0]["action"] == {
         "action": "type",
-        "frame_id": 7,
+        "frame_id": 8,
         "target_element_id": "webview-root",
         "window_handle": 0x100,
         "text": r"C:\Temp\writs-e2e\writs",
@@ -212,12 +218,15 @@ def test_fill_routes_through_gatekeeper_and_checks_postcondition_readback(capsys
         {"ok": False, "error": "unauthenticated observer envelope: bad-signature"},
         {"ok": True, "decision": {"kind": "denied", "approved": False}},
         {"ok": True, "decision": {"kind": "postcondition-unverified", "approved": False}},
+        {"ok": False, "error": "OSError: audit disk full"},
     ],
 )
 def test_gatekeeper_refusal_or_unverified_never_retried_blindly(capsys, gate_reply):
     adapter = _FakeAdapter(0x100)
     code, reply = _run(capsys, _fill(), adapter, transport=lambda *a: gate_reply)
-    if gate_reply["ok"] and gate_reply["decision"]["kind"] == "postcondition-unverified":
+    if not gate_reply["ok"] and "error" in gate_reply and "OSError" in gate_reply["error"]:
+        assert (code, reply["decision"]) == (EXIT_OUTCOME_UNKNOWN, "outcome_unknown")
+    elif gate_reply["ok"] and gate_reply["decision"]["kind"] == "postcondition-unverified":
         assert (code, reply["decision"]) == (EXIT_OUTCOME_UNKNOWN, "outcome_unknown")
     else:
         assert (code, reply["decision"]) == (1, "refused")
@@ -236,11 +245,18 @@ def test_lost_gatekeeper_reply_after_mutating_send_is_outcome_unknown(capsys):
     assert adapter.calls == []
 
 
-def test_stale_frame_or_hash_and_unavailable_observer_fail_closed(capsys):
+def test_stale_frame_missing_target_and_unavailable_observer_fail_closed(capsys):
     adapter = _FakeAdapter(0x100)
     sent = []
-    code, reply = _run(capsys, {**_click(), "expected_frame_hash": "0" * 64}, adapter, sent=sent)
+    same_frame = {**_click(), "expected_frame_id": 8}
+    code, reply = _run(capsys, same_frame, adapter, sent=sent)
     assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "frame_changed")
+    gone_target = {
+        **_click(),
+        "action": {"kind": "click_uia", "control": {"automation_id": "gone"}},
+    }
+    code_t, reply_t = _run(capsys, gone_target, adapter, sent=sent)
+    assert (code_t, reply_t["reason_code"]) == (1, "target_changed") and sent == []
     no_frame = {k: v for k, v in _click().items() if k != "expected_frame_id"}
     code2, reply2 = _run(capsys, no_frame, adapter, sent=sent)
     assert (code2, reply2["reason_code"]) == (1, "missing_frame_evidence") and sent == []
@@ -250,11 +266,46 @@ def test_stale_frame_or_hash_and_unavailable_observer_fail_closed(capsys):
     assert (code3, reply3["reason_code"]) == (1, "observer_unavailable") and adapter.calls == []
 
 
-def test_dry_run_decision_skips_live_postcondition_readback(capsys):
+def test_live_observer_service_incrementing_frames_admits_act(capsys):
+    from psoperator.perception.webview_snapshot import WebView2SnapshotBuilder
+    from psoperator.services.observer import ObserverService
+
+    adapter = _FakeAdapter(0x100)
+    capture = SimpleNamespace(grab=lambda: Frame.from_image(1, Image.new("RGB", (20, 10), "white")))
+    obs_service = ObserverService(
+        capture,
+        SnapshotSigner(KEY, observer_epoch="e" * 64),
+        webview_builder=WebView2SnapshotBuilder(
+            adapter_factory=lambda h: adapter, hwnd_resolver=lambda wc, h: 0x100
+        ),
+    )
+    client = SimpleNamespace(
+        observe=lambda **kw: AttestedSnapshot.model_validate(
+            obs_service.handle({"version": 2, "op": "observe", **kw})["attestation"]
+        )
+    )
+    pre = client.observe(webview_window_class="Tauri Window", webview_hwnd=0x100)
+    req = {
+        **_click(),
+        "expected_frame_id": pre.snapshot.frame_id,
+        "expected_frame_hash": pre.snapshot.frame_hash,
+    }
+    code, reply = _run(capsys, req, adapter, observer=client)
+    assert code == 0 and reply["decision"] == "approved" and adapter.go_clicked is True
+
+
+def test_dry_run_with_postconditions_fails_closed(capsys):
     adapter = _FakeAdapter(0x100)
     code, reply = _run(capsys, _fill(), adapter, transport=lambda *a: _approved("dry-run"))
-    assert (code, reply["decision"], reply["reason_code"]) == (0, "approved", "dry-run")
+    assert (code, reply["decision"], reply["reason_code"]) == (
+        EXIT_OUTCOME_UNKNOWN,
+        "outcome_unknown",
+        "postcondition-unverified",
+    )
     assert adapter.values["root"] == r"C:\example\old"
+    no_conds = {**_click(), "postconditions": []}
+    code2, reply2 = _run(capsys, no_conds, adapter, transport=lambda *a: _approved("dry-run"))
+    assert (code2, reply2["decision"], reply2["reason_code"]) == (0, "approved", "dry-run")
 
 
 @pytest.fixture

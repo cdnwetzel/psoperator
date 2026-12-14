@@ -220,6 +220,7 @@ def run_webview_journey_step(
     expected_hash = payload.get("expected_frame_hash")
     if (
         type(expected_frame) is not int
+        or expected_frame < 1
         or not isinstance(expected_hash, str)
         or not re.fullmatch(LOWER_SHA256_PATTERN, expected_hash)
     ):
@@ -236,8 +237,12 @@ def run_webview_journey_step(
     except Exception as exc:
         return _reply(*_failed_decision("webview_bind_failed", str(exc)))
     snap = attestation.snapshot
-    if expected_frame != snap.frame_id or expected_hash != snap.frame_hash:
+    # ObserverService increments frame_id on every capture: require a strictly
+    # newer signed frame and confirm the target element still exists in it.
+    if snap.frame_id <= expected_frame:
         return _reply(*_failed_decision("frame_changed"))
+    if snap.find(f"webview-{aid}") is None:
+        return _reply(*_failed_decision("target_changed"))
 
     os_action: dict[str, Any] = {
         "action": "type" if kind == "fill_uia" else "click",
@@ -259,27 +264,42 @@ def run_webview_journey_step(
     except (OSError, IPCError) as exc:
         return _reply(*_unknown_reply(f"reply_lost:{exc}"))
     if reply.get("ok") is not True or not isinstance(reply.get("decision"), dict):
-        return _reply(
-            *_failed_decision(str(reply.get("error") or reply.get("reason") or "envelope_rejected"))
+        err = str(reply.get("error") or reply.get("reason") or "envelope_rejected")
+        pre_exec = (
+            "invalid request:",
+            "unauthenticated observer envelope:",
+            "WebView2 ",
+            "before_frame_hash ",
         )
+        if err.startswith(pre_exec):
+            return _reply(*_failed_decision(err))
+        return _reply(*_unknown_reply(f"gatekeeper_error:{err}"))
     decision = reply["decision"]
     out_kind = str(decision.get("kind") or "unknown")
-    fields = {"audit_seq": decision.get("audit_seq"), "audit_hash": decision.get("audit_hash")}
-    if out_kind == "postcondition-unverified":
+    fields = {
+        "audit_seq": decision.get("audit_seq"),
+        "audit_hash": decision.get("audit_hash"),
+        "before_frame_hash": decision.get("before_frame_hash"),
+        "after_frame_hash": decision.get("after_frame_hash"),
+    }
+    approved = out_kind in ("executed", "dry-run") and decision.get("approved") is True
+    if out_kind == "postcondition-unverified" or (
+        out_kind == "dry-run" and conds and decision.get("postcondition_result") != "passed"
+    ):
         out = {
             "decision": "outcome_unknown",
-            "reason_code": out_kind,
-            "detail": decision.get("reason"),
+            "reason_code": "postcondition-unverified",
+            "detail": decision.get("reason") or "dry-run cannot verify postconditions",
             **fields,
         }
         return _reply(out, EXIT_OUTCOME_UNKNOWN)
-    if not decision.get("approved"):
+    if not approved:
         return _reply({"decision": "refused", "reason_code": out_kind, **fields}, EXIT_FAILED)
-    if out_kind != "dry-run":
+    if out_kind == "executed":
         try:
             unverified = _check_postconditions(uia_factory(target_hwnd), conds)
         except Exception as exc:
             unverified = _unknown_reply("postcondition-unverified", str(exc))
         if unverified is not None:
-            return _reply(*unverified)
+            return _reply({**unverified[0], **fields}, EXIT_OUTCOME_UNKNOWN)
     return _reply({"decision": "approved", "reason_code": out_kind, **fields}, 0)
