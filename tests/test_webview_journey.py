@@ -1,38 +1,42 @@
-"""R-303 WebView2 journey-step bridge: observe, assert_env, fill/click, fail-closed."""
+"""R-303 WebView2 journey-step bridge: service-routed act, readback, fail-closed."""
 
 from __future__ import annotations
 
 import io
 import json
-from types import SimpleNamespace
 
 import pytest
-from PIL import Image
 
 from psoperator import cli
-from psoperator.perception.capture import Frame
+from psoperator.common.attestation import AttestationKey, SnapshotSigner
+from psoperator.common.schema import PerceptionSnapshot, UIElementRef
+from psoperator.config import load_config
 from psoperator.perception.webview_uia import UiaControl, WebView2UiaError
 from psoperator.runtime import webview_journey as wj
 from psoperator.runtime.webview_journey import EXIT_OUTCOME_UNKNOWN, run_webview_journey_step
+from psoperator.services.observer_client import ObserverUnavailable
 
 SANDBOX = {"NJCOURTS_WRITS_SANDBOX_ROOT": r"C:\Temp\writs-e2e"}
+FRAME_HASH = "a" * 64
+KEY = AttestationKey("observer-v1", b"s" * 32)
 
 
 class _FakeAdapter:
     def __init__(self, hwnd):
         self.hwnd, self.values, self.calls = hwnd, {"root": r"C:\example\old"}, []
-        self.fail_with = self.read_fail_with = self.controls_fail_with = None
+        self.read_fail_with = self.controls_fail_with = None
         self.stop_enabled = True
+        self.go_clicked = False
         self.extra_controls = []
 
-    def controls(self, *, automation_id=None):
+    def controls(self, *, automation_id=None, include_values=True):
         if self.controls_fail_with:
             raise self.controls_fail_with
         controls = [
             UiaControl("Edit", "Folder", "root", (1, 2, 3, 4), True, self.values["root"]),
             *self.extra_controls,
         ]
-        if ("click", "go") in self.calls:
+        if self.go_clicked:
             controls.append(
                 UiaControl("Button", "Stop", "stop", (5, 6, 7, 8), self.stop_enabled, None)
             )
@@ -40,34 +44,75 @@ class _FakeAdapter:
             controls.append(UiaControl("Button", "Go", "go", (5, 6, 7, 8), True, None))
         return [c for c in controls if automation_id is None or c.automation_id == automation_id]
 
-    def fill(self, aid, text):
+    def fill(self, aid, text):  # pragma: no cover - bridge must never write directly
         self.calls.append(("fill", aid, text))
-        if self.fail_with:
-            raise self.fail_with
-        self.values[aid] = text
 
     def read_value(self, aid):
         if self.read_fail_with:
             raise self.read_fail_with
         return self.values[aid]
 
-    def click(self, aid):
+    def click(self, aid):  # pragma: no cover - bridge must never write directly
         self.calls.append(("click", aid))
-        if self.fail_with:
-            raise self.fail_with
 
 
-def _capture():
-    return SimpleNamespace(grab=lambda: Frame.from_image(7, Image.new("RGB", (20, 10), "white")))
+def _attestation(frame_id=7, frame_hash=FRAME_HASH):
+    el = UIElementRef(
+        element_id="webview-go",
+        frame_id=frame_id,
+        label="Go",
+        bbox=(5, 6, 3, 2),
+        control_type="Button",
+        source="a11y",
+    )
+    snap = PerceptionSnapshot(
+        frame_id=frame_id,
+        captured_at=1000.0 + frame_id,
+        frame_hash=frame_hash,
+        screen_size=(20, 10),
+        elements=(el,),
+    )
+    return SnapshotSigner(KEY, observer_epoch="e" * 64).sign(snap, issued_at=1001.0 + frame_id)
 
 
-def _run(capsys, payload, adapter, **kw):
+class _FakeObserver:
+    def __init__(self, error=None):
+        self.error = error
+
+    def observe(self, **kw):
+        if self.error:
+            raise self.error
+        return _attestation()
+
+
+def _approved(kind="executed"):
+    return {"ok": True, "decision": {"kind": kind, "approved": True, "audit_seq": 1}}
+
+
+def _run(capsys, payload, adapter, *, transport=None, observer=None, sent=None, **kw):
+    def _default_transport(host, port, wire, timeout):
+        act = wire["action"]
+        if act["action"] == "type":
+            adapter.values[act["target_element_id"].removeprefix("webview-")] = act["text"]
+        elif act["action"] == "click":
+            adapter.go_clicked = True
+        return _approved()
+
+    gate_transport = transport or _default_transport
+
+    def _spy(host, port, wire, timeout):
+        if sent is not None:
+            sent.append(wire)
+        return gate_transport(host, port, wire, timeout)
+
     code = run_webview_journey_step(
         json.dumps(payload),
-        hwnd=0x100,
-        adapter_factory=lambda h: adapter,
-        capture_factory=_capture,
-        class_reader=lambda h: "Tauri Window",
+        hwnd=kw.pop("hwnd", 0x100),
+        config=load_config(),
+        observer_client=observer or _FakeObserver(),
+        uia_factory=lambda h: adapter,
+        hwnd_resolver=lambda wc, h: h or 0x100,
+        transport=_spy,
         env=kw.pop("env", SANDBOX),
         **kw,
     )
@@ -77,6 +122,9 @@ def _run(capsys, payload, adapter, **kw):
 def _fill(text=r"C:\Temp\writs-e2e\writs"):
     return {
         "op": "act",
+        "expected_frame_id": 7,
+        "expected_frame_hash": FRAME_HASH,
+        "expected_window_handle": 0x100,
         "action": {"kind": "fill_uia", "control": {"automation_id": "root"}, "text": text},
         "postconditions": [{"control_value_equals": {"automation_id": "root", "text": text}}],
     }
@@ -85,6 +133,8 @@ def _fill(text=r"C:\Temp\writs-e2e\writs"):
 def _click(hwnd=0x100, **extra):
     return {
         "op": "act",
+        "expected_frame_id": 7,
+        "expected_frame_hash": FRAME_HASH,
         "expected_window_handle": hwnd,
         "action": {"kind": "click_uia", "control": {"automation_id": "go"}},
         **extra,
@@ -106,7 +156,7 @@ def test_observe_returns_controls_and_frame_hash(capsys):
         code == 0 and reply["state"]["frame_id"] == 7 and reply["state"]["window_handle"] == 0x100
     )
     assert [c["automation_id"] for c in reply["state"]["controls"]] == ["root", "go"]
-    assert len(reply["observer"]["frame_hash"]) == 64 and reply["frame_png_b64"]
+    assert reply["observer"] == {"frame_hash": FRAME_HASH, "key_id": "observer-v1"}
 
 
 def test_assert_env_preflight(capsys):
@@ -132,10 +182,19 @@ def test_assert_env_preflight(capsys):
     assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "sandbox_env_mismatch")
 
 
-def test_fill_uia_checks_postcondition_readback_and_exit_3(capsys):
+def test_fill_routes_through_gatekeeper_and_checks_postcondition_readback(capsys):
     adapter = _FakeAdapter(0x100)
-    assert _run(capsys, _fill(), adapter)[1]["decision"] == "approved"
-    assert adapter.calls == [("fill", "root", r"C:\Temp\writs-e2e\writs")]
+    sent = []
+    assert _run(capsys, _fill(), adapter, sent=sent)[1]["decision"] == "approved"
+    assert adapter.calls == [] and adapter.values["root"] == r"C:\Temp\writs-e2e\writs"
+    assert sent[0]["action"] == {
+        "action": "type",
+        "frame_id": 7,
+        "target_element_id": "webview-root",
+        "window_handle": 0x100,
+        "text": r"C:\Temp\writs-e2e\writs",
+    }
+    assert sent[0]["webview_window_class"] == "Tauri Window" and sent[0]["webview_hwnd"] == 0x100
     adapter.read_fail_with = WebView2UiaError("bound window is gone")
     _assert_unknown(_run(capsys, _fill(), adapter), "postcondition-unverified")
     adapter.read_fail_with = None
@@ -148,21 +207,54 @@ def test_fill_uia_checks_postcondition_readback_and_exit_3(capsys):
 
 
 @pytest.mark.parametrize(
-    "msg", ["SetValue failed", "post-fill read-back failed", "read-back mismatch"]
+    "gate_reply",
+    [
+        {"ok": False, "error": "unauthenticated observer envelope: bad-signature"},
+        {"ok": True, "decision": {"kind": "denied", "approved": False}},
+        {"ok": True, "decision": {"kind": "postcondition-unverified", "approved": False}},
+    ],
 )
-def test_unverified_write_errors_exit_3(capsys, msg):
+def test_gatekeeper_refusal_or_unverified_never_retried_blindly(capsys, gate_reply):
     adapter = _FakeAdapter(0x100)
-    adapter.fail_with = WebView2UiaError(msg, unverified=True)
-    _assert_unknown(_run(capsys, _fill(), adapter), "webview_uia_unverified")
+    code, reply = _run(capsys, _fill(), adapter, transport=lambda *a: gate_reply)
+    if gate_reply["ok"] and gate_reply["decision"]["kind"] == "postcondition-unverified":
+        assert (code, reply["decision"]) == (EXIT_OUTCOME_UNKNOWN, "outcome_unknown")
+    else:
+        assert (code, reply["decision"]) == (1, "refused")
+    assert adapter.calls == [] and adapter.values["root"] == r"C:\example\old"
 
 
-def test_click_invoke_failure_is_outcome_unknown_and_focus_loss_is_refused(capsys):
+def test_lost_gatekeeper_reply_after_mutating_send_is_outcome_unknown(capsys):
+    def _lost(*a):
+        raise OSError("connection reset by peer")
+
     adapter = _FakeAdapter(0x100)
-    adapter.fail_with = WebView2UiaError("bound window is not the foreground window")
-    code, reply = _run(capsys, _click(), adapter)
-    assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "webview_uia_refused")
-    adapter.fail_with = WebView2UiaError("UIA InvokePattern.Invoke failed", unverified=True)
-    _assert_unknown(_run(capsys, _click(), adapter), "webview_uia_unverified")
+    sent = []
+    code, reply = _run(capsys, _fill(), adapter, transport=_lost, sent=sent)
+    assert code == EXIT_OUTCOME_UNKNOWN and reply["decision"] == "outcome_unknown"
+    assert reply["reason_code"].startswith("reply_lost:") and len(sent) == 1
+    assert adapter.calls == []
+
+
+def test_stale_frame_or_hash_and_unavailable_observer_fail_closed(capsys):
+    adapter = _FakeAdapter(0x100)
+    sent = []
+    code, reply = _run(capsys, {**_click(), "expected_frame_hash": "0" * 64}, adapter, sent=sent)
+    assert (code, reply["decision"], reply["reason_code"]) == (1, "refused", "frame_changed")
+    no_frame = {k: v for k, v in _click().items() if k != "expected_frame_id"}
+    code2, reply2 = _run(capsys, no_frame, adapter, sent=sent)
+    assert (code2, reply2["reason_code"]) == (1, "missing_frame_evidence") and sent == []
+    code3, reply3 = _run(
+        capsys, _click(), adapter, observer=_FakeObserver(error=ObserverUnavailable("down"))
+    )
+    assert (code3, reply3["reason_code"]) == (1, "observer_unavailable") and adapter.calls == []
+
+
+def test_dry_run_decision_skips_live_postcondition_readback(capsys):
+    adapter = _FakeAdapter(0x100)
+    code, reply = _run(capsys, _fill(), adapter, transport=lambda *a: _approved("dry-run"))
+    assert (code, reply["decision"], reply["reason_code"]) == (0, "approved", "dry-run")
+    assert adapter.values["root"] == r"C:\example\old"
 
 
 @pytest.fixture
@@ -177,14 +269,14 @@ def test_click_uia_control_present_postcondition(capsys, fast_clock):
     cond = [{"control_present": {"automation_id": "stop", "enabled": True}}]
     code, reply = _run(capsys, _click(postconditions=cond), adapter)
     assert code == 0 and reply["decision"] == "approved"
-    assert adapter.calls == [("click", "go")]
+    assert adapter.calls == []
 
     class _DelayedAdapter(_FakeAdapter):
         def __init__(self, hwnd):
             super().__init__(hwnd)
             self.reads = 0
 
-        def controls(self, *, automation_id=None):
+        def controls(self, *, automation_id=None, include_values=True):
             self.reads += 1
             if self.reads < 4:
                 return [
@@ -196,7 +288,7 @@ def test_click_uia_control_present_postcondition(capsys, fast_clock):
                     ]
                     if automation_id is None or c.automation_id == automation_id
                 ]
-            return super().controls(automation_id=automation_id)
+            return super().controls(automation_id=automation_id, include_values=include_values)
 
     delayed = _DelayedAdapter(0x100)
     code, reply = _run(capsys, _click(postconditions=cond), delayed)
@@ -205,7 +297,7 @@ def test_click_uia_control_present_postcondition(capsys, fast_clock):
     adapter = _FakeAdapter(0x100)
     gone = [{"control_present": {"automation_id": "go", "enabled": True}}]
     _assert_unknown(_run(capsys, _click(postconditions=gone), adapter), "postcondition-unverified")
-    assert adapter.calls == [("click", "go")]
+    assert adapter.calls == []
 
     adapter = _FakeAdapter(0x100)
     adapter.stop_enabled = False
@@ -274,56 +366,15 @@ def test_fill_uia_control_present_and_enabled_variants(capsys, fast_clock):
         },
         _click(hwnd=True),
         _click(hwnd=0x999),
+        _click(hwnd=None),
+        {**_fill("x"), "action": {"kind": "fill_uia", "control": {"automation_id": " root "}}},
     ],
 )
 def test_malformed_postconditions_and_handles_refuse_before_write(capsys, payload):
     adapter = _FakeAdapter(0x100)
-    code, reply = _run(capsys, payload, adapter)
-    assert (code, reply["decision"]) == (1, "refused") and adapter.calls == []
-
-
-def test_class_lookup_requires_expected_window_handle_on_act(monkeypatch, capsys):
-    adapter = _FakeAdapter(0x100)
-    monkeypatch.setattr(wj, "find_visible_window_by_class", lambda cls: 0x100)
-    code = run_webview_journey_step(
-        json.dumps(_click(hwnd=None)),
-        window_class="Tauri Window",
-        adapter_factory=lambda h: adapter,
-        class_reader=lambda h: "Tauri Window",
-        env=SANDBOX,
-    )
-    reply = json.loads(capsys.readouterr().out)
-    assert (code, reply["reason_code"]) == (1, "missing_window_handle") and adapter.calls == []
-
-
-def test_enum_windows_callback_skips_unreadable_and_checks_counts(monkeypatch, capsys):
-    import ctypes
-
-    def _run_enum(hwnds, classes, visible=1, ret=1):
-        def _get_class(h, buf, _n):
-            if classes[h] is None:
-                return 0
-            buf.value = classes[h]
-            return len(classes[h])
-
-        fake = SimpleNamespace(
-            EnumWindows=lambda cb, lp: [cb(h, 0) for h in hwnds] and ret,
-            IsWindowVisible=lambda h: visible,
-            GetWindow=lambda h, g: 0,
-            GetClassNameW=_get_class,
-        )
-        monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **k: fake, raising=False)
-        return wj.find_visible_window_by_class("Tauri Window")
-
-    assert _run_enum([10, 20, 30], {10: None, 20: "Other", 30: "Tauri Window"}) == 30
-    with pytest.raises(WebView2UiaError, match="found 0"):
-        _run_enum([10], {10: "Tauri Window"}, visible=0)
-    with pytest.raises(WebView2UiaError, match="found 2"):
-        _run_enum([10, 20], {10: "Tauri Window", 20: "Tauri Window"})
-    with pytest.raises(WebView2UiaError, match="EnumWindows failed"):
-        _run_enum([], {}, ret=0)
-    code = run_webview_journey_step("{}", hwnd=0x100, class_reader=lambda h: "Other")
-    assert code == 1 and "webview_bind_failed" in capsys.readouterr().out
+    sent = []
+    code, reply = _run(capsys, payload, adapter, sent=sent)
+    assert (code, reply["decision"]) == (1, "refused") and adapter.calls == [] and sent == []
 
 
 def test_cli_stdin_wiring_and_empty_class_fails_closed(monkeypatch):
