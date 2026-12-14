@@ -149,19 +149,19 @@ def test_origin_guard_latches_invalidation_and_rejects_naive_except_probe_refuse
     assert (
         guard.check("https://cdn.example:8443/frame", kind="iframe") == "https://cdn.example:8443"
     )
-    with pytest.raises(ProbeRefused):
+    with pytest.raises(ProbeInvalidated) as pre:
         guard.check("https://evil.example", kind="redirect", mutated=False)
+    assert pre.value.exit_code == 2 and not isinstance(pre.value, ProbeRefused)
     # Latched: subsequent valid navigations are still refused, callback fired once.
     with pytest.raises(ProbeInvalidated) as post:
         guard.check("https://portal.example/next", mutated=True)
     assert post.value.mutated is True and post.value.exit_code == 3
-    assert not isinstance(post.value, ProbeRefused) and len(reasons) == 1
-    assert guard.invalidated is not None
+    assert len(reasons) == 1 and guard.invalidated is not None
 
 
 def test_origin_guard_enforces_midrun_ttl_expiry():
     now = [NOW]
-    guard = OriginGuard(_probe(ttl_days=0.01), clock=lambda: now[0])
+    guard = OriginGuard(_probe(probed_at=NOW, ttl_days=0.01), clock=lambda: now[0])
     assert guard.check("https://portal.example/") == "https://portal.example"
     now[0] += 3600
     with pytest.raises(ProbeInvalidated) as halted:
