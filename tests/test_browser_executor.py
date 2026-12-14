@@ -291,8 +291,8 @@ def test_gatekeeper_service_browser_post_observer_and_audit_redaction(tmp_path):
     assert resp2["ok"] is False and "browser_cdp_port" in resp2["error"] and calls == []
 
 
-def test_cli_run_executor_browser_cdp_guards(monkeypatch, tmp_path):
-    monkeypatch.setenv("PSOPERATOR_IPC_SECRET_PATH", str(tmp_path / "ipc.secret"))
+def test_cli_run_executor_browser_cdp_guards(private, monkeypatch):
+    monkeypatch.setenv("PSOPERATOR_IPC_SECRET_PATH", str(private.home / "ipc.secret"))
     assert cli.main(["executor", "--backend", "browser-cdp"]) == 2
     assert (
         cli.main(
