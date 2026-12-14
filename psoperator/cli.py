@@ -22,6 +22,7 @@ from psoperator.gatekeeper.attestation_gate import AttestationGate, GateStateErr
 from psoperator.gatekeeper.audit import verify
 from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.remote_executor import RemoteExecutor
+from psoperator.perception.browser_dom import BrowserDomSnapshotBuilder
 from psoperator.perception.snapshot import SnapshotBuilder
 from psoperator.perception.webview_snapshot import WebView2SnapshotBuilder
 from psoperator.runtime.freshness import FreshnessTracker
@@ -286,6 +287,7 @@ def _run_observer(config: PSOperatorConfig, backend: str | None) -> int:
         signer,
         snapshots,
         webview_builder=WebView2SnapshotBuilder(max_elements=config.observer_max_elements),
+        browser_builder=BrowserDomSnapshotBuilder(max_elements=config.observer_max_elements),
     )
     return 0
 

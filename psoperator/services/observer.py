@@ -21,6 +21,7 @@ from psoperator.common.schema import (
     ObserverRequest,
 )
 from psoperator.config import PSOperatorConfig
+from psoperator.perception.browser_dom import BrowserDomSnapshotBuilder
 from psoperator.perception.capture import Frame, MSSCapture, ScreenCapture
 from psoperator.perception.snapshot import SnapshotBuilder
 from psoperator.perception.webview_snapshot import WebView2SnapshotBuilder
@@ -39,12 +40,14 @@ class ObserverService:
         snapshot_builder: SnapshotBuilder | None = None,
         *,
         webview_builder: WebView2SnapshotBuilder | None = None,
+        browser_builder: BrowserDomSnapshotBuilder | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._capture = capture
         self._signer = signer
         self._snapshots = snapshot_builder or SnapshotBuilder()
         self._webview_builder = webview_builder
+        self._browser_builder = browser_builder
         self._clock = clock
         self._started_at = clock()
         self._last_success_at: float | None = None
@@ -87,7 +90,12 @@ class ObserverService:
             health=self.health().model_dump(mode="json"),
         )
 
-    def _observe(self, webview_window_class: str = "", webview_hwnd: int | None = None) -> dict:
+    def _observe(
+        self,
+        webview_window_class: str = "",
+        webview_hwnd: int | None = None,
+        browser_cdp_port: int | None = None,
+    ) -> dict:
         if self._closed:
             return self._failure("observer unavailable: service is stopped")
         try:
@@ -102,6 +110,10 @@ class ObserverService:
                 snapshot = self._webview_builder.build(
                     frame, window_class=webview_window_class, hwnd=webview_hwnd
                 )
+            elif browser_cdp_port is not None:
+                if self._browser_builder is None:
+                    raise ValueError("observer has no browser DOM snapshot builder configured")
+                snapshot = self._browser_builder.build(frame, cdp_port=browser_cdp_port)
             else:
                 snapshot = self._snapshots.build(frame)
             if (
@@ -135,7 +147,9 @@ class ObserverService:
             return self._failure(f"invalid observer request: {exc}")
         if request.op == "health":
             return self._response(ok=True, health=self.health().model_dump(mode="json"))
-        return self._observe(request.webview_window_class, request.webview_hwnd)
+        return self._observe(
+            request.webview_window_class, request.webview_hwnd, request.browser_cdp_port
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -168,9 +182,16 @@ def serve(
     snapshot_builder: SnapshotBuilder | None = None,
     *,
     webview_builder: WebView2SnapshotBuilder | None = None,
+    browser_builder: BrowserDomSnapshotBuilder | None = None,
 ) -> None:
     """Serve until interrupted, always releasing the capture backend."""
-    service = ObserverService(capture, signer, snapshot_builder, webview_builder=webview_builder)
+    service = ObserverService(
+        capture,
+        signer,
+        snapshot_builder,
+        webview_builder=webview_builder,
+        browser_builder=browser_builder,
+    )
     try:
         IPCServer(host, port).serve_forever(service.handle)
     finally:

@@ -64,12 +64,15 @@ class ObserverClient:
         *,
         webview_window_class: str | None = None,
         webview_hwnd: int | None = None,
+        browser_cdp_port: int | None = None,
     ) -> AttestedSnapshot:
         extra: dict[str, object] = {}
         if webview_window_class is not None:
             extra["webview_window_class"] = webview_window_class
         if webview_hwnd is not None:
             extra["webview_hwnd"] = webview_hwnd
+        if browser_cdp_port is not None:
+            extra["browser_cdp_port"] = browser_cdp_port
         response = self._call("observe", **extra)
         health = self._health(response)
         if not response.get("ok"):

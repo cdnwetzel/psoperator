@@ -130,13 +130,20 @@ class ObserverRequest(BaseModel):
     op: Literal["observe", "health"]
     webview_window_class: StrictStr = Field(default="", max_length=256)
     webview_hwnd: StrictInt | None = Field(default=None, gt=0, le=2**63 - 1)
+    browser_cdp_port: StrictInt | None = Field(default=None, ge=1, le=65535)
 
     @model_validator(mode="after")
     def _webview_fields_valid(self) -> "ObserverRequest":
         if self.webview_hwnd is not None and not self.webview_window_class:
             raise ValueError("webview_hwnd requires webview_window_class")
-        if self.op != "observe" and (self.webview_window_class or self.webview_hwnd is not None):
-            raise ValueError("webview_* fields are only valid for op='observe'")
+        if self.webview_window_class and self.browser_cdp_port is not None:
+            raise ValueError("webview_* and browser_cdp_port are mutually exclusive")
+        if self.op != "observe" and (
+            self.webview_window_class
+            or self.webview_hwnd is not None
+            or self.browser_cdp_port is not None
+        ):
+            raise ValueError("webview_*/browser_cdp_port fields are only valid for op='observe'")
         return self
 
 
