@@ -174,3 +174,19 @@ def test_resolve_failed_and_clean_failure_resume_without_rerunning_verified(tmp_
         with pytest.raises(ValueError):
             with store.hold_lock(bad_id):
                 pass
+
+
+def test_resolve_final_step_and_closed_session_rejected(tmp_path):
+    store = _store(tmp_path)
+    run_id = store.start_run(JOURNEY, ["only"])
+    with store.open_run(run_id, JOURNEY) as session:
+        session.begin_step(0, "only")
+        session.complete_step(0, status="outcome_unknown")
+        stale = session
+    with pytest.raises(CheckpointMismatch):
+        stale.begin_step(0, "only")
+    store.resolve_step(run_id, 0, resolution="verified", inspection_sha256=INSPECTION, audit_seq=7)
+    with store.open_run(run_id, JOURNEY, resume=True) as session:
+        assert session.plan.next_index == 1
+        session.finish_run("completed")
+    assert store.get_run(run_id).status == "completed"
