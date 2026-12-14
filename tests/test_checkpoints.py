@@ -35,7 +35,7 @@ def test_start_run_and_invalid_inputs(tmp_path):
     for bad_hash in ("D" * 64, "short", None):
         with pytest.raises(ValueError):
             store.start_run(bad_hash, STEPS)
-    for bad_steps in ([], ["dup", "dup"], ["  "], ["x" * 129]):
+    for bad_steps in ([], "abc", ["dup", "dup"], ["  "], ["x" * 129]):
         with pytest.raises(ValueError):
             store.start_run(JOURNEY, bad_steps)
 
@@ -49,12 +49,19 @@ def test_crash_mid_step_leaves_running_row_and_blocks_next_step(tmp_path):
     store.begin_step(run_id, 2, STEPS[2])
     # Simulated crash before complete_step: step 2 stays 'running' on disk.
     assert store.steps(run_id)[2].status == "running"
-    with pytest.raises(CheckpointAmbiguous) as blocked:
-        store.begin_step(run_id, 3, STEPS[3])
-    assert blocked.value.exit_code == 3
+    for idx in (2, 3):
+        with pytest.raises(CheckpointAmbiguous) as blocked:
+            store.begin_step(run_id, idx, STEPS[idx])
+        assert blocked.value.exit_code == 3
     store.finish_run(run_id, "halted")
     with pytest.raises(CheckpointMismatch):
         store.begin_step(run_id, 2, STEPS[2])
+    with pytest.raises(CheckpointMismatch):
+        store.complete_step(run_id, 2, status="verified", audit_seq=12)
+    with pytest.raises(CheckpointMismatch):
+        store.finish_run(run_id, "failed")
+    with pytest.raises(CheckpointMismatch):
+        store.finish_run(run_id, "completed")
 
 
 def test_cannot_skip_unverified_steps_or_complete_open_run(tmp_path):

@@ -112,10 +112,10 @@ class CheckpointStore:
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self._db_path, timeout=10.0, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA synchronous = FULL")
         try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA synchronous = FULL")
             yield conn
         finally:
             conn.close()
@@ -133,7 +133,7 @@ class CheckpointStore:
 
     def start_run(self, journey_sha256: str, step_names: Sequence[str]) -> str:
         _check_sha256(journey_sha256, "journey_sha256")
-        if not step_names or len(step_names) > 1000:
+        if isinstance(step_names, (str, bytes)) or not step_names or len(step_names) > 1000:
             raise ValueError("step_names must contain 1..1000 entries")
         for name in step_names:
             if not isinstance(name, str) or not name.strip() or len(name) > 128:
@@ -179,6 +179,8 @@ class CheckpointStore:
                 "SELECT name, status FROM run_steps WHERE run_id = ? AND step_index = ?",
                 (run_id, step_index),
             ).fetchone()
+            if row is not None and row["name"] == name and row["status"] in _AMBIGUOUS:
+                raise CheckpointAmbiguous(f"step {step_index}:{name!r} is {row['status']}")
             if row is None or row["name"] != name or row["status"] not in ("pending", "failed"):
                 state = row["status"] if row else None
                 raise CheckpointMismatch(f"step {step_index}:{name!r} not pending ({state})")
@@ -214,6 +216,9 @@ class CheckpointStore:
             _check_sha256(bundle_digest, "bundle_digest")
         now = self._clock()
         with self._tx() as conn:
+            run = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run is None or run["status"] not in ("running", "resuming"):
+                raise CheckpointMismatch(f"run {run_id!r} is not active")
             cur = conn.execute(
                 "UPDATE run_steps SET status = ?, audit_seq = ?, bundle_digest = ?, ts = ? "
                 "WHERE run_id = ? AND step_index = ? AND status = 'running'",
@@ -223,11 +228,14 @@ class CheckpointStore:
                 raise CheckpointMismatch(f"step {step_index} of {run_id} is not running")
 
     def finish_run(self, run_id: str, status: Literal["completed", "halted", "failed"]) -> None:
-        """Mark a run finished; ``completed`` requires every step verified or skipped."""
+        """Mark an active run finished; ``completed`` requires every step verified or skipped."""
         if status not in ("completed", "halted", "failed"):
             raise ValueError("invalid run status")
         now = self._clock()
         with self._tx() as conn:
+            run = conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if run is None or run["status"] not in ("running", "resuming"):
+                raise CheckpointMismatch(f"run {run_id!r} is not active")
             if status == "completed":
                 open_steps = conn.execute(
                     "SELECT COUNT(*) FROM run_steps WHERE run_id = ? "
@@ -236,12 +244,10 @@ class CheckpointStore:
                 ).fetchone()[0]
                 if open_steps:
                     raise CheckpointMismatch("cannot complete a run with unverified steps")
-            cur = conn.execute(
+            conn.execute(
                 "UPDATE runs SET status = ?, finished_at = ? WHERE id = ?",
                 (status, now, run_id),
             )
-            if cur.rowcount != 1:
-                raise CheckpointMismatch(f"unknown run_id {run_id!r}")
 
     def steps(self, run_id: str) -> tuple[StepRow, ...]:
         with self._connect() as conn:
