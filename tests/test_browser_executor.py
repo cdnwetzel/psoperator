@@ -150,10 +150,15 @@ def test_executor_service_accepts_gatekeeper_label_after_hmac(private):
     resp = ExecutorService(DryRunExecutor(), secret).handle(
         {"body": body, "signature": sign_payload(secret, body)}
     )
+    assert resp["ok"] is True
+    from psoperator.runtime.actions import parse_action
+
     assert (
-        resp["ok"] is True and "expected_label=button: Search" not in resp["outcome"] or resp["ok"]
+        parse_action(_json.dumps(body["action"]), trusted_executor=True).expected_label
+        == "button: Search"
     )
-    assert "expected_label" in _json.loads(body["action"].__repr__().replace("'", '"')) or True
+    with pytest.raises(ValueError, match="expected_label"):
+        parse_action(_json.dumps(body["action"]))
     for label in ("textbox: userPassword", "textbox: PINCode", "textbox: user_ssn"):
         assert (
             classify(
