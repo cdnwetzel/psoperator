@@ -1,20 +1,23 @@
-"""A10 crash-safe SQLite step checkpoints (core store).
+"""A10 crash-safe SQLite step checkpoints and explicit ``--resume`` sessions.
 
 Step proof lives in ``psoperator``'s hash-chained ``AuditLog`` (referenced by
 ``audit_seq``) and the RL-011-redacted v2 bundle (``bundle_digest``); arbitrary
 ``evidence_json`` blobs are never stored here. A step transitions to
-``running`` and commits **before** any mutation is sent, and a step can only
-start once every prior step is ``verified`` or ``skipped``.
+``running`` and commits **before** any mutation is sent. ``open_run(..., resume=True)``
+is explicit, holds a per-run OS lock across the session, refuses a
+``journey_sha256`` mismatch (exit 2), and refuses with exit 3 if any prior step
+is ``running`` or ``outcome_unknown`` until a human calls ``resolve_step``.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -264,3 +267,145 @@ class CheckpointStore:
                 if r
                 else None
             )
+
+    @contextmanager
+    def hold_lock(self, run_id: str) -> Iterator[None]:
+        """Hold an OS-level single-writer lock for ``run_id`` (released on crash)."""
+        if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+            raise ValueError("run_id must be a 1..64 character filename-safe token")
+        fd = os.open(f"{self._db_path}.{run_id}.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError as exc:
+                raise CheckpointLocked(f"run {run_id} is locked by another writer") from exc
+            yield
+        finally:
+            try:
+                if acquired:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @contextmanager
+    def open_run(
+        self, run_id: str, journey_sha256: str, *, resume: bool = False
+    ) -> Iterator[RunSession]:
+        """Hold the single-writer lock across a run or explicit resume session."""
+        _check_sha256(journey_sha256, "journey_sha256")
+        with self.hold_lock(run_id):
+            with self._tx() as conn:
+                run = conn.execute(
+                    "SELECT journey_sha256, status FROM runs WHERE id = ?", (run_id,)
+                ).fetchone()
+                if run is None:
+                    raise CheckpointMismatch(f"unknown run_id {run_id!r}")
+                if run["journey_sha256"] != journey_sha256:
+                    raise CheckpointMismatch("journey_sha256 does not match the stored run")
+                steps = self._rows(conn, run_id)
+                if resume:
+                    if run["status"] == "completed":
+                        raise CheckpointMismatch(f"run {run_id} is already completed")
+                    ambiguous = [s for s in steps if s.status in _AMBIGUOUS]
+                    if ambiguous:
+                        detail = ", ".join(f"{s.step_index}:{s.name}={s.status}" for s in ambiguous)
+                        raise CheckpointAmbiguous(
+                            f"refusing resume with ambiguous step state: {detail}"
+                        )
+                    conn.execute("UPDATE runs SET status = 'resuming' WHERE id = ?", (run_id,))
+                elif run["status"] not in ("running", "resuming"):
+                    raise CheckpointMismatch(f"run {run_id} is not active")
+            yield RunSession(self, run_id, ResumePlan(run_id, steps))
+
+    def resume(self, run_id: str, journey_sha256: str) -> ResumePlan:
+        """Validate resumability under the writer lock and return the plan."""
+        with self.open_run(run_id, journey_sha256, resume=True) as session:
+            return session.plan
+
+    def resolve_step(
+        self,
+        run_id: str,
+        step_index: int,
+        *,
+        resolution: Literal["verified", "failed"],
+        inspection_sha256: str,
+        audit_seq: int | None = None,
+        _lock_held: bool = False,
+    ) -> None:
+        """Record an explicit human disposition after inspecting the target app."""
+        if resolution not in ("verified", "failed"):
+            raise ValueError("resolution must be 'verified' or 'failed'")
+        _check_sha256(inspection_sha256, "inspection_sha256")
+        _check_audit_seq(audit_seq, required=resolution == "verified")
+        now = self._clock()
+        lock = self.hold_lock(run_id) if not _lock_held else nullcontext()
+        with lock, self._tx() as conn:
+            row = conn.execute(
+                "SELECT status FROM run_steps WHERE run_id = ? AND step_index = ?",
+                (run_id, step_index),
+            ).fetchone()
+            if row is None or row["status"] not in _AMBIGUOUS:
+                raise CheckpointMismatch("only a running or outcome_unknown step can be resolved")
+            digest = inspection_sha256 if resolution == "verified" else None
+            conn.execute(
+                "UPDATE run_steps SET status = ?, audit_seq = ?, "
+                "bundle_digest = COALESCE(bundle_digest, ?), ts = ? "
+                "WHERE run_id = ? AND step_index = ?",
+                (resolution, audit_seq, digest, now, run_id, step_index),
+            )
+            conn.execute(
+                "UPDATE runs SET status = 'halted', finished_at = ? "
+                "WHERE id = ? AND status != 'completed'",
+                (now, run_id),
+            )
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    run_id: str
+    steps: tuple[StepRow, ...]
+
+    @property
+    def next_index(self) -> int:
+        for row in self.steps:
+            if row.status not in ("verified", "skipped"):
+                return row.step_index
+        return len(self.steps)
+
+
+@dataclass
+class RunSession:
+    """A lock-holding run or resume session for a journey runner."""
+
+    store: CheckpointStore
+    run_id: str
+    plan: ResumePlan
+
+    def begin_step(self, step_index: int, name: str) -> None:
+        self.store.begin_step(self.run_id, step_index, name)
+
+    def complete_step(self, step_index: int, **kw: object) -> None:
+        self.store.complete_step(self.run_id, step_index, **kw)  # type: ignore[arg-type]
+
+    def finish_run(self, status: Literal["completed", "halted", "failed"]) -> None:
+        self.store.finish_run(self.run_id, status)
+
+    def resolve_step(self, step_index: int, **kw: object) -> None:
+        self.store.resolve_step(self.run_id, step_index, _lock_held=True, **kw)  # type: ignore[arg-type]
