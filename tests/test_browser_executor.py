@@ -322,3 +322,42 @@ def test_cli_run_executor_browser_cdp_guards(private, monkeypatch):
     monkeypatch.setattr(cli, "serve_executor", lambda *a, **k: seen.update(args=a))
     assert cli.main(["executor", "--backend", "browser-cdp", "--browser-cdp-port", "9222"]) == 0
     assert seen["args"][2].name == "browser-cdp"
+
+
+def test_executor_allowlist_accepts_full_page_url_with_path():
+    from psoperator.perception.browser_dom import EXTRACT_DOM_SCRIPT as _EXTRACT
+
+    class _PageCdp:
+        target_url = "https://portal.example/case/123"
+
+        def evaluate(self, expr):
+            if expr == _EXTRACT:
+                return {
+                    "url": self.target_url,
+                    "elements": [
+                        {"role": "button", "name": "Go", "x": 1, "y": 1, "w": 10, "h": 10}
+                    ],
+                }
+            return {"ok": True}
+
+        def close(self):
+            pass
+
+    ex = BrowserCdpExecutor(
+        cdp_port=9222,
+        cdp_factory=lambda port: _PageCdp(),
+        allowed_origins=["https://portal.example"],
+    )
+    assert (
+        ex.execute(Action(ActionKind.CLICK, 1, target_element_id="browser-0"))
+        == "browser-cdp clicked button"
+    )
+    bad = BrowserCdpExecutor(
+        cdp_port=9222,
+        cdp_factory=lambda port: _PageCdp(),
+        allowed_origins=["https://other.example"],
+    )
+    from psoperator.perception.browser_dom import BrowserDomError
+
+    with pytest.raises(BrowserDomError, match="allowlist"):
+        bad.execute(Action(ActionKind.CLICK, 1, target_element_id="browser-0"))

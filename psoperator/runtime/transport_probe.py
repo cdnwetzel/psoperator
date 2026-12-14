@@ -63,7 +63,11 @@ def _valid_host(host: str) -> str:
     return host
 
 
-def _origin_of_url(url: str) -> str:
+def origin_of_url(url: str) -> str:
+    """Return ``scheme://host[:port]`` for a full URL, permitting paths/queries.
+
+    Userinfo, non-ASCII hosts, backslashes, and control characters are refused.
+    """
     # Reject non-ASCII (including U+3002 / ZWJ / IDNA-2003 folds), backslashes,
     # whitespace, and C0/DEL controls that WHATWG and urllib parse differently.
     if (
@@ -98,7 +102,7 @@ def canonical_origin(url: str) -> str:
     parts = urlsplit(url)
     if parts.path not in ("", "/") or "?" in url or "#" in url:
         raise ValueError("origin must not contain a path, query, or fragment")
-    return _origin_of_url(url)
+    return origin_of_url(url)
 
 
 class TransportProbe(BaseModel):
@@ -163,7 +167,7 @@ def check_launch(
     if clock < probe.probed_at - _CLOCK_SKEW_S:
         raise ProbeRefused("transport probe is future-dated beyond clock skew")
     try:
-        target = _origin_of_url(url)
+        target = origin_of_url(url)
     except ValueError as exc:
         raise ProbeRefused(str(exc)) from exc
     if target != probe.origin:
@@ -220,7 +224,7 @@ class OriginGuard:
             raise ProbeInvalidated(self._invalidated, mutated=mutated)
         self._check_fresh(mutated)
         try:
-            origin = _origin_of_url(url)
+            origin = origin_of_url(url)
         except ValueError as exc:
             self._halt(f"unparseable {kind} URL", mutated)
             raise exc  # unreachable: _halt always raises
