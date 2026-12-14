@@ -333,7 +333,9 @@ def test_observer_signs_with_the_configured_epoch(private, monkeypatch, capsys):
 
     captured = {}
 
-    def _capture_serve(host, port, capture, signer, snapshots, *, webview_builder=None):
+    def _capture_serve(
+        host, port, capture, signer, snapshots, *, webview_builder=None, browser_builder=None
+    ):
         captured["epoch"] = signer.observer_epoch
 
     monkeypatch.setattr("psoperator.cli.build_observer_capture", lambda cfg, backend: object())
