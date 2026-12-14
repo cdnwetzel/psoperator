@@ -49,7 +49,7 @@ def test_call_roundtrip_with_trailing_frame_in_handshake_packet():
     def _server(srv):
         conn, _ = srv.accept()
         key = _key_of(conn.recv(4096).decode())
-        reply = json.dumps({"id": 1, "result": {"value": 42}}).encode()
+        reply = json.dumps({"id": 1, "result": {"result": {"value": 42}}}).encode()
         conn.sendall(_handshake(_accept_for(key)) + bytes([0x81, len(reply)]) + reply)
         client_frame = conn.recv(4096)
         assert client_frame[1] & 0x80  # client frames must be masked
