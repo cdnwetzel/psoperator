@@ -69,6 +69,7 @@ _T2_PATTERNS = [
     r"\bsubscribe\b",
     r"\bconfirm (your )?account\b",
     r"\bchange (my )?(email|password|username)\b",
+    r"\bsubmit\b",
 ]
 
 _T3_PATTERNS = [
@@ -78,7 +79,7 @@ _T3_PATTERNS = [
     r"\bwipe\b",
     r"\bremove permanently\b",
     r"\bempty (the )?(trash|recycle bin)\b",
-    r"\brm -rf\b",
+    r"\brm\s+-?rf\b",
     r"\bdel /[fsq]\b",
     r"\btransfer\b",
     r"\bwire\b",
@@ -92,6 +93,7 @@ _T3_PATTERNS = [
     r"\bsecurity code\b",
     r"\bsign in\b",
     r"\blog ?in\b",
+    r"\bportal[\s_]+submit\b",
 ]
 
 _CREDENTIAL_TEXT = re.compile(r"(?i)\b(password|passwd|ssn|cvv|pin)\b")
@@ -117,7 +119,9 @@ def classify(
     """Deterministic tier assignment. Conservative on ambiguity."""
     policy = policy or {"t2": [], "t3": []}
     ctx = context or ActionContext()
-    hay = ctx.haystack() + " " + (action.text or "").casefold()
+    raw_hay = " ".join([ctx.window_title, ctx.app_name, ctx.target_text])
+    split_hay = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", raw_hay)
+    hay = re.sub(r"[_-]+", " ", split_hay).casefold() + " " + (action.text or "").casefold()
     reasons: list[str] = []
 
     t3_hits = _match_any(_T3_PATTERNS + policy["t3"], hay)
@@ -128,12 +132,21 @@ def classify(
         reasons.append(f"destructive chord {'+'.join(action.keys)}")
         return RiskAssessment(RiskTier.T3_DESTRUCTIVE, tuple(reasons))
     if action.kind is ActionKind.TYPE and action.text:
-        if _CREDENTIAL_TEXT.search(ctx.haystack()) or _FINANCIAL_KEYS.search(action.text):
+        if (
+            _CREDENTIAL_TEXT.search(ctx.haystack())
+            or _FINANCIAL_KEYS.search(action.text)
+            or "(password)" in ctx.target_text
+        ):
             reasons.append("typing into a credential/financial field")
             return RiskAssessment(RiskTier.T3_DESTRUCTIVE, tuple(reasons))
     if t3_hits:
         reasons.extend(f"T3 keyword {p!r}" for p in t3_hits)
         return RiskAssessment(RiskTier.T3_DESTRUCTIVE, tuple(reasons))
+
+    # T2: mutating browser form fills always require confirmation (D6 portal_form_fill)
+    if action.kind is ActionKind.TYPE and (action.target_element_id or "").startswith("browser-"):
+        reasons.append("browser form fill requires T2 approval")
+        return RiskAssessment(RiskTier.T2_SENSITIVE, tuple(reasons))
 
     # T2: sensitive keywords in context or typed text
     if t2_hits:

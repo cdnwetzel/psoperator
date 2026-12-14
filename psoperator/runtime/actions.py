@@ -60,6 +60,7 @@ class Action:
     seconds: float | None = None  # wait
     button: str = "left"
     reason: str | None = None  # fail
+    expected_label: str | None = None  # gatekeeper-bound attested label (never client-set)
 
     def __post_init__(self) -> None:
         _validate(self)
@@ -77,6 +78,7 @@ class Action:
             "amount",
             "seconds",
             "reason",
+            "expected_label",
         ):
             v = getattr(self, k)
             if v is not None:
@@ -112,6 +114,8 @@ _ALLOWED_FIELDS = {
 
 
 def _from_mapping(m: dict) -> Action:
+    if "expected_label" in m:
+        raise ActionParseError("expected_label is assigned by the gatekeeper, never by a client")
     unexpected = set(m) - _ALLOWED_FIELDS
     if unexpected:
         raise ActionParseError(f"unexpected action fields: {sorted(unexpected)}")
@@ -146,6 +150,8 @@ def _validate(a: Action) -> None:
         raise ActionParseError("frame_id must be an integer")
     if a.target_element_id is not None and not (1 <= len(a.target_element_id) <= 128):
         raise ActionParseError("target_element_id must contain 1..128 characters")
+    if a.expected_label is not None and len(a.expected_label) > 512:
+        raise ActionParseError("expected_label exceeds 512 characters")
     if a.window_handle is not None and (type(a.window_handle) is not int or a.window_handle <= 0):
         raise ActionParseError("window_handle must be a positive integer")
     if len(a.keys) > 4:

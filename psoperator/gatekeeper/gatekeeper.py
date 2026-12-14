@@ -606,6 +606,7 @@ class Gatekeeper:
                     reason="target_element_id is absent from the current perception snapshot",
                     frame=frame,
                 )
+            action = replace(action, expected_label=element.label)
             if action.kind in (
                 ActionKind.CLICK,
                 ActionKind.RIGHT_CLICK,
@@ -947,7 +948,9 @@ class Gatekeeper:
         text_free = binding is not None or placeholder is not None or self._bound_input_only
         if not text_free:
             entry = action.to_dict()
-            if entry.get("text") and (action.target_element_id or "").startswith("webview-"):
+            if entry.get("text") and (action.target_element_id or "").startswith(
+                ("webview-", "browser-")
+            ):
                 entry["text"] = "<redacted>"
             audited = reason
             frame_id = action.frame_id

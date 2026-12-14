@@ -190,11 +190,13 @@ class LoopbackCdp:
         ]
         if not pages:
             raise CdpError(f"no attachable page target on port {port}")
-        return cls(
+        cdp = cls(
             str(pages[0]["webSocketDebuggerUrl"]),
             _check_time(deadline),
             target_url=str(pages[0].get("url") or ""),
         )
+        cdp._timeout_s = timeout_s
+        return cdp
 
     def _recv_exact(self, n: int, deadline: float) -> bytes:
         if n > _MAX_FRAME_BYTES:
