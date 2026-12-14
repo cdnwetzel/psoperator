@@ -36,9 +36,9 @@ def _probe(**kw) -> TransportProbe:
         ("https://EXAMPLE.com:443/", "https://example.com"),
         ("http://example.com:80", "http://example.com"),
         ("https://example.com:8443", "https://example.com:8443"),
-        ("https://sub.example.com.", "https://sub.example.com"),
         ("https://[::1]:9443", "https://[::1]:9443"),
-        ("https://bücher.example", "https://xn--bcher-kva.example"),
+        ("https://xn--bcher-kva.example", "https://xn--bcher-kva.example"),
+        ("https://127.0.0.1:8080", "https://127.0.0.1:8080"),
     ],
 )
 def test_canonical_origin_normalizes(raw, expected):
@@ -53,13 +53,26 @@ def test_canonical_origin_normalizes(raw, expected):
         "https://portal.example/path",
         "https://portal.example?x=1",
         "https://portal.example#frag",
+        "https://portal.example?",
+        "https://portal.example#",
         "javascript:alert(1)",
         "file:///C:/Windows/win.ini",
         "chrome://settings",
         "https://portal.example:99999",
+        "https://portal.example:0",
         "https://",
         "portal.example",
         "https://por tal.example",
+        "https://sub.example.com.",
+        "https://...",
+        "https://.",
+        "https://bücher.example",
+        "https://straße.example",
+        "https://portal\u200d.example",
+        "https://portal.example\u3002",
+        "https://portal.example\x00",
+        "https://portal.example%2fevil.example",
+        "https://evil.example\\portal.example",
     ],
 )
 def test_canonical_origin_rejects_confusion_and_non_web(bad):
@@ -120,6 +133,8 @@ def test_headed_ok_allows_headed_and_refuses_headless():
         (_probe(), "https://other.example", False, NOW),
         (_probe(ttl_days=0.01), "https://portal.example", False, NOW),
         (_probe(), "https://portal.example", False, NOW - 7200),
+        (_probe(), "https://portal.example", False, float("nan")),
+        (_probe(), "https://portal.example", None, NOW),
     ],
 )
 def test_check_launch_fails_closed(probe, url, headless, now):
@@ -127,19 +142,31 @@ def test_check_launch_fails_closed(probe, url, headless, now):
         check_launch(probe, url=url, headless=headless, now=now)
 
 
-def test_origin_guard_allows_admitted_origins_and_halts_out_of_allowlist():
-    guard = OriginGuard(_probe())
+def test_origin_guard_latches_invalidation_and_rejects_naive_except_probe_refused():
+    reasons = []
+    guard = OriginGuard(_probe(), on_invalidate=reasons.append)
     assert guard.check("https://portal.example/case/1") == "https://portal.example"
     assert (
         guard.check("https://cdn.example:8443/frame", kind="iframe") == "https://cdn.example:8443"
     )
-    for bad in ("https://evil.example", "https://portal.example@evil.example", "data:text/html,hi"):
-        with pytest.raises(ProbeInvalidated) as pre:
-            guard.check(bad, kind="redirect", mutated=False)
-        assert pre.value.mutated is False
-        with pytest.raises(ProbeInvalidated) as post:
-            guard.check(bad, kind="popup", mutated=True)
-        assert post.value.mutated is True
+    with pytest.raises(ProbeRefused):
+        guard.check("https://evil.example", kind="redirect", mutated=False)
+    # Latched: subsequent valid navigations are still refused, callback fired once.
+    with pytest.raises(ProbeInvalidated) as post:
+        guard.check("https://portal.example/next", mutated=True)
+    assert post.value.mutated is True and post.value.exit_code == 3
+    assert not isinstance(post.value, ProbeRefused) and len(reasons) == 1
+    assert guard.invalidated is not None
+
+
+def test_origin_guard_enforces_midrun_ttl_expiry():
+    now = [NOW]
+    guard = OriginGuard(_probe(ttl_days=0.01), clock=lambda: now[0])
+    assert guard.check("https://portal.example/") == "https://portal.example"
+    now[0] += 3600
+    with pytest.raises(ProbeInvalidated) as halted:
+        guard.check("https://portal.example/next", mutated=True)
+    assert "expired" in str(halted.value) and halted.value.exit_code == 3
 
 
 @pytest.mark.parametrize(
@@ -162,3 +189,5 @@ def test_bot_challenge_invalidates_probe_and_marks_mutated(status, body):
     with pytest.raises(ProbeInvalidated) as post:
         guard.inspect_response(status_code=status, body_sample=body, mutated=True)
     assert post.value.mutated is True
+    with pytest.raises(ProbeInvalidated):
+        guard.check("https://portal.example/after-challenge")

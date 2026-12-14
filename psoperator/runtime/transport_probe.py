@@ -11,11 +11,12 @@ or with ``mutated=True`` after one (``outcome_unknown``, exit 3).
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -25,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictStr, model
 ProbeVerdict = Literal["api-exists", "assisted-only", "headed-ok", "headless-ok"]
 MAX_TTL_DAYS = 90.0
 _CLOCK_SKEW_S = 60.0
+_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 _CHALLENGE_RE = re.compile(
     r"imperva|incapsula|_abck|akamai|cf-chl|cloudflare|recaptcha|hcaptcha|captcha"
     r"|bot[- ]?challenge|error\s*15",
@@ -35,30 +37,54 @@ _CHALLENGE_RE = re.compile(
 class ProbeRefused(RuntimeError):
     """Preflight refusal (CLI exit 2): no automated browser may launch."""
 
+    exit_code = 2
 
-class ProbeInvalidated(ProbeRefused):
+
+class ProbeInvalidated(RuntimeError):
     """Mid-run halt: ``mutated=False`` -> refused (2); ``mutated=True`` -> outcome_unknown (3)."""
 
     def __init__(self, message: str, *, mutated: bool = False) -> None:
         super().__init__(message)
         self.mutated = mutated
+        self.exit_code = 3 if mutated else 2
+
+
+def _valid_host(host: str) -> str:
+    """Validate an ASCII DNS name or IP literal without IDNA-2003 collapsing."""
+    if not host or len(host) > 253 or host.endswith("."):
+        raise ValueError("empty or trailing-dot hostname is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+        return f"[{ip.compressed}]" if ip.version == 6 else ip.compressed
+    except ValueError:
+        pass
+    if any(not _LABEL_RE.fullmatch(label) for label in host.split(".")):
+        raise ValueError(f"invalid ASCII DNS hostname {host!r}")
+    return host
 
 
 def _origin_of_url(url: str) -> str:
-    if not isinstance(url, str) or not url or len(url) > 2048 or any(c.isspace() for c in url):
-        raise ValueError("invalid origin URL")
+    # Reject non-ASCII (including U+3002 / ZWJ / IDNA-2003 folds), backslashes,
+    # whitespace, and C0/DEL controls that WHATWG and urllib parse differently.
+    if (
+        not isinstance(url, str)
+        or not 1 <= len(url) <= 2048
+        or any(ord(c) < 0x21 or ord(c) > 0x7E for c in url)
+        or "\\" in url
+    ):
+        raise ValueError("invalid or non-ASCII origin URL")
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         raise ValueError(f"unsupported URL scheme {parts.scheme!r}")
     if parts.username is not None or parts.password is not None:
         raise ValueError("userinfo is not allowed in origins")
     host = parts.hostname
-    if not host:
-        raise ValueError("origin requires a hostname")
-    host = host.rstrip(".").encode("idna").decode("ascii").lower()
-    if ":" in host:
-        host = f"[{host}]"
+    if not host or "%" in host:
+        raise ValueError("invalid or percent-encoded hostname")
+    host = _valid_host(host.lower())
     port = parts.port
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("port must be between 1 and 65535")
     default = 80 if parts.scheme == "http" else 443
     return (
         f"{parts.scheme}://{host}" if port in (None, default) else f"{parts.scheme}://{host}:{port}"
@@ -68,7 +94,7 @@ def _origin_of_url(url: str) -> str:
 def canonical_origin(url: str) -> str:
     """Return ``scheme://host[:port]`` for a bare origin, refusing paths/queries/userinfo."""
     parts = urlsplit(url)
-    if parts.path not in ("", "/") or parts.query or parts.fragment:
+    if parts.path not in ("", "/") or "?" in url or "#" in url:
         raise ValueError("origin must not contain a path, query, or fragment")
     return _origin_of_url(url)
 
@@ -126,6 +152,10 @@ def check_launch(
 ) -> TransportProbe:
     """Verify freshness, target origin, and verdict mode before browser launch."""
     clock = time.time() if now is None else now
+    if isinstance(clock, bool) or not isinstance(clock, (int, float)) or not math.isfinite(clock):
+        raise ProbeRefused("invalid clock")
+    if type(headless) is not bool:
+        raise ProbeRefused("headless must be a boolean")
     if clock > probe.probed_at + probe.ttl_days * 86_400:
         raise ProbeRefused(f"transport probe for {probe.origin} expired")
     if clock < probe.probed_at - _CLOCK_SKEW_S:
@@ -144,33 +174,61 @@ def check_launch(
         )
     if probe.verdict == "headed-ok" and headless:
         raise ProbeRefused("verdict headed-ok refuses --headless launch")
+    if probe.verdict not in ("headed-ok", "headless-ok"):
+        raise ProbeRefused(f"unsupported verdict {probe.verdict!r}")
     return probe
 
 
 class OriginGuard:
-    """Runtime origin allowlist + bot-challenge tripwire for an admitted probe."""
+    """Latching origin allowlist, TTL, and bot-challenge tripwire for a probe."""
 
-    def __init__(self, probe: TransportProbe) -> None:
+    def __init__(
+        self,
+        probe: TransportProbe,
+        *,
+        clock: Callable[[], float] = time.time,
+        on_invalidate: Callable[[str], None] | None = None,
+    ) -> None:
         self._origins = frozenset((probe.origin, *probe.allowed_origins))
+        self._expires_at = probe.probed_at + probe.ttl_days * 86_400
+        self._clock = clock
+        self._on_invalidate = on_invalidate
+        self._invalidated: str | None = None
+
+    @property
+    def invalidated(self) -> str | None:
+        return self._invalidated
+
+    def _halt(self, reason: str, mutated: bool) -> None:
+        if self._invalidated is None:
+            self._invalidated = reason
+            if self._on_invalidate is not None:
+                self._on_invalidate(reason)
+        raise ProbeInvalidated(self._invalidated, mutated=mutated)
 
     def check(self, url: str, *, kind: str = "navigation", mutated: bool = False) -> str:
+        if self._invalidated is not None:
+            raise ProbeInvalidated(self._invalidated, mutated=mutated)
+        if self._clock() > self._expires_at:
+            self._halt("transport probe expired mid-run", mutated)
         try:
             origin = _origin_of_url(url)
         except ValueError as exc:
-            raise ProbeInvalidated(f"unparseable {kind} URL", mutated=mutated) from exc
+            self._halt(f"unparseable {kind} URL", mutated)
+            raise exc  # unreachable: _halt always raises
         if origin not in self._origins:
-            raise ProbeInvalidated(
-                f"{kind} origin {origin} outside admitted allowlist", mutated=mutated
-            )
+            self._halt(f"{kind} origin {origin} outside admitted allowlist", mutated)
         return origin
 
     def inspect_response(
         self, *, status_code: int, body_sample: str = "", mutated: bool = False
     ) -> None:
         """Invalidate the run on 401/403/429 or a bot-challenge body marker."""
+        if self._invalidated is not None:
+            raise ProbeInvalidated(self._invalidated, mutated=mutated)
         challenge = bool(_CHALLENGE_RE.search(body_sample[:65_536]))
         if status_code in (401, 403, 429) or challenge:
-            raise ProbeInvalidated(
+            self._halt(
                 f"bot challenge / access denied (HTTP {status_code}, challenge={challenge})",
-                mutated=mutated,
+                mutated,
             )
