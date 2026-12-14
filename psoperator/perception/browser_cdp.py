@@ -215,12 +215,7 @@ class LoopbackCdp:
     def _decode_frame(self, deadline: float) -> tuple[int, bytes]:
         b1, b2 = self._recv_exact(2, deadline)
         opcode = b1 & 0x0F
-        if (
-            b2 & 0x80
-            or (b1 & 0x70)
-            or (opcode not in (0x1, 0x8, 0x9, 0xA))
-            or (opcode != 0x1 and not (b1 & 0x80))
-        ):
+        if b2 & 0x80 or (b1 & 0x70) or not (b1 & 0x80) or (opcode not in (0x1, 0x8, 0x9, 0xA)):
             raise CdpError("masked, fragmented, RSV, or continuation server frame refused")
         length = b2 & 0x7F
         if length == 126:

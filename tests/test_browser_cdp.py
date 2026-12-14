@@ -81,7 +81,7 @@ def test_strict_frame_validation_rejects_masked_fragmented_continuation(tail):
 
     port, _, _ = _serve_once(_server)
     cdp = LoopbackCdp(f"ws://127.0.0.1:{port}/devtools/page/1", timeout_s=3.0)
-    with pytest.raises(CdpError):
+    with pytest.raises(CdpError, match="refused"):
         cdp.call("Runtime.enable")
     cdp.close()
 
