@@ -357,5 +357,7 @@ def test_executor_allowlist_accepts_full_page_url_with_path():
         cdp_factory=lambda port: _PageCdp(),
         allowed_origins=["https://other.example"],
     )
-    with pytest.raises(ValueError, match="allowlist"):
+    from psoperator.perception.browser_dom import BrowserDomError
+
+    with pytest.raises(BrowserDomError, match="allowlist"):
         bad.execute(Action(ActionKind.CLICK, 1, target_element_id="browser-0"))
