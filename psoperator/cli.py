@@ -208,6 +208,9 @@ def _run_executor(
 
 
 def _run_gatekeeper(config: PSOperatorConfig, browser_port: int | None = None) -> int:
+    if browser_port is not None and not 1 <= browser_port <= 65535:
+        print("--browser-cdp-port must be in 1..65535", file=sys.stderr)
+        return 2
     kill_switch_path = _kill_switch_path(config)
     if kill_switch_path is None:
         return 1

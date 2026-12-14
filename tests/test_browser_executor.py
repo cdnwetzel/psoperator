@@ -289,6 +289,9 @@ def test_gatekeeper_service_browser_post_observer_and_audit_redaction(tmp_path):
     }
     resp2 = service.handle(bad)
     assert resp2["ok"] is False and "browser_cdp_port" in resp2["error"] and calls == []
+    wrong_port = {**bad, "browser_cdp_port": 9333}
+    resp3 = service.handle(wrong_port)
+    assert resp3["ok"] is False and "browser_cdp_port" in resp3["error"] and calls == []
 
 
 def test_cli_run_executor_browser_cdp_guards(private, monkeypatch):
