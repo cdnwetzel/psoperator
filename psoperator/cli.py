@@ -162,10 +162,7 @@ def _run_executor(
 
             focus_guard = FocusGuard(Win32FocusProbe(), default_hwnd=focus_hwnd)
         elif selected == "webview-uia":
-            print(
-                "webview-uia executor requires --focus-hwnd (no unverified-focus mode)",
-                file=sys.stderr,
-            )
+            print("webview-uia requires --focus-hwnd", file=sys.stderr)
             return 2
         elif not allow_unverified_focus:
             print(
