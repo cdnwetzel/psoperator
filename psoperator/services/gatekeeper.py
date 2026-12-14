@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from psoperator.common.ipc import IPCServer
-from psoperator.common.schema import LOWER_SHA256_PATTERN, AttestedSnapshot
+from psoperator.common.schema import LOWER_SHA256_PATTERN, AttestedSnapshot, PerceptionSnapshot
 from psoperator.gatekeeper.attestation_gate import AttestationGate, EnvelopeRejected
 from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.risk import ActionContext
+from psoperator.gatekeeper.webview_executor import automation_id_of
+from psoperator.perception.webview_snapshot import MAX_WINDOW_CLASS_CHARS
 from psoperator.runtime.actions import parse_action
 from psoperator.runtime.freshness import FreshnessTracker
 from psoperator.runtime.postconditions import MAX_POSTCONDITIONS, Postcondition
@@ -35,10 +38,13 @@ class GatekeeperService:
         gatekeeper: Gatekeeper,
         freshness: FreshnessTracker,
         attestation_gate: AttestationGate,
+        *,
+        webview_observer: Callable[[str, int | None], PerceptionSnapshot] | None = None,
     ) -> None:
         self._gatekeeper = gatekeeper
         self._freshness = freshness
         self._gate = attestation_gate
+        self._webview_observer = webview_observer
         # The delta baseline for frame_changed / frame_unchanged is the last
         # R-203-admitted snapshot this service saw, never a client claim.
         self._last_attested_hash: str | None = None
@@ -61,6 +67,15 @@ class GatekeeperService:
                 isinstance(before_hash, str) and re.fullmatch(LOWER_SHA256_PATTERN, before_hash)
             ):
                 raise ValueError("invalid before_frame_hash")
+            webview_class = request.get("webview_window_class", "")
+            webview_hwnd = request.get("webview_hwnd")
+            if webview_class or webview_hwnd is not None:
+                if not (
+                    isinstance(webview_class, str)
+                    and 1 <= len(webview_class) <= MAX_WINDOW_CLASS_CHARS
+                    and (webview_hwnd is None or (type(webview_hwnd) is int and webview_hwnd > 0))
+                ):
+                    raise ValueError("invalid webview target")
         except Exception as exc:
             return {"ok": False, "error": f"invalid request: {type(exc).__name__}: {exc}"}
 
@@ -77,6 +92,20 @@ class GatekeeperService:
 
         # Only now is the enclosed snapshot cryptographically trusted.
         snapshot = attestation.snapshot
+        post_observer = None
+        if automation_id_of(action.target_element_id) is not None:
+            if not webview_class or self._webview_observer is None:
+                return {
+                    "ok": False,
+                    "error": "WebView2 target requires a configured WebView2 observer",
+                }
+            if webview_hwnd is not None and action.window_handle != webview_hwnd:
+                return {"ok": False, "error": "WebView2 hwnd does not match action window_handle"}
+
+            def post_observer() -> PerceptionSnapshot:
+                assert self._webview_observer is not None
+                return self._webview_observer(webview_class, webview_hwnd)
+
         if before_hash is not None and before_hash != self._last_attested_hash:
             return {
                 "ok": False,
@@ -97,6 +126,7 @@ class GatekeeperService:
             require_bound_input=True,
             postconditions=postconditions,
             before_frame_hash=baseline_hash,
+            post_observer=post_observer,
         )
         return {
             "ok": True,
@@ -124,6 +154,10 @@ def serve(
     gatekeeper: Gatekeeper,
     freshness: FreshnessTracker,
     attestation_gate: AttestationGate,
+    *,
+    webview_observer: Callable[[str, int | None], PerceptionSnapshot] | None = None,
 ) -> None:
-    service = GatekeeperService(gatekeeper, freshness, attestation_gate)
+    service = GatekeeperService(
+        gatekeeper, freshness, attestation_gate, webview_observer=webview_observer
+    )
     IPCServer(host, port).serve_forever(service.handle)

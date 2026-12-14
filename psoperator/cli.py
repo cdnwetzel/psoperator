@@ -52,7 +52,7 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("path", nargs="?", type=Path)
 
     executor = commands.add_parser("executor", help="run the authenticated executor service")
-    executor.add_argument("--backend", choices=("dryrun", "pynput", "ch9329"))
+    executor.add_argument("--backend", choices=("dryrun", "pynput", "ch9329", "webview-uia"))
     executor.add_argument(
         "--focus-hwnd",
         type=int,
@@ -203,6 +203,13 @@ def _run_gatekeeper(config: PSOperatorConfig) -> int:
         gate.admit(envelope)
         return envelope.snapshot
 
+    def _after_webview_snap(window_class: str, hwnd: int | None):
+        envelope = post_observer_client.observe(
+            webview_window_class=window_class, webview_hwnd=hwnd
+        )
+        gate.admit(envelope)
+        return envelope.snapshot
+
     gatekeeper = Gatekeeper(config, freshness, CLIApproval(), executor, post_observer=_after_snap)
 
     # R-203: the service authenticates observer envelopes, so it cannot start
@@ -235,7 +242,14 @@ def _run_gatekeeper(config: PSOperatorConfig) -> int:
     # Flushed: under a service manager stdout is a pipe, and the server below
     # never returns, so a buffered line might never reach the operator.
     print(f"gatekeeper watching kill switch at {kill_switch_path}", flush=True)
-    serve_gatekeeper(config.gatekeeper_host, config.gatekeeper_port, gatekeeper, freshness, gate)
+    serve_gatekeeper(
+        config.gatekeeper_host,
+        config.gatekeeper_port,
+        gatekeeper,
+        freshness,
+        gate,
+        webview_observer=_after_webview_snap,
+    )
     return 0
 
 

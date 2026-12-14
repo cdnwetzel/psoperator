@@ -10,6 +10,12 @@ from psoperator.common.ipc import request
 from psoperator.runtime.actions import Action
 
 
+class ExecutionUnverifiedError(RuntimeError):
+    """The executor may already have mutated the target before failing."""
+
+    unverified = True
+
+
 class RemoteExecutor:
     name = "remote"
 
@@ -32,7 +38,10 @@ class RemoteExecutor:
             timeout=self._timeout,
         )
         if not response.get("ok"):
-            raise RuntimeError(response.get("error", "remote executor rejected request"))
+            message = str(response.get("error", "remote executor rejected request"))
+            if response.get("unverified") is True:
+                raise ExecutionUnverifiedError(message)
+            raise RuntimeError(message)
         backend = str(response.get("executor", "remote"))
         self.name = "dry-run" if backend == "dry-run" else f"remote:{backend}"
         return str(response.get("outcome", "remote executor completed"))

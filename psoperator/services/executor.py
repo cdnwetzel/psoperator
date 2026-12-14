@@ -10,6 +10,7 @@ from psoperator.common.auth import signature_is_valid
 from psoperator.common.ipc import IPCServer
 from psoperator.gatekeeper.executor import DryRunExecutor, Executor, PynputExecutor
 from psoperator.gatekeeper.executor_ch9329 import CH9329Executor
+from psoperator.gatekeeper.webview_executor import WebView2UiaExecutor
 from psoperator.runtime.actions import Action, parse_action
 
 
@@ -20,6 +21,8 @@ def build_executor(backend: str, *, port: str, baudrate: int | None) -> Executor
         return PynputExecutor()
     if backend == "ch9329":
         return CH9329Executor(port=port, baudrate=baudrate)
+    if backend == "webview-uia":
+        return WebView2UiaExecutor()
     raise ValueError(f"unknown executor backend {backend!r}")
 
 
@@ -72,7 +75,11 @@ class ExecutorService:
                 "outcome": self._executor.execute(action),
             }
         except Exception as exc:
-            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            return {
+                "ok": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "unverified": bool(getattr(exc, "unverified", False)),
+            }
 
 
 def serve(
