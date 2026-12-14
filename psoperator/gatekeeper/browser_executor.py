@@ -22,7 +22,7 @@ from psoperator.perception.browser_dom import (
     BrowserTransport,
 )
 from psoperator.runtime.actions import Action, ActionKind
-from psoperator.runtime.transport_probe import OriginGuard, canonical_origin
+from psoperator.runtime.transport_probe import OriginGuard, canonical_origin, origin_of_url
 
 _ELEMENT_RE = re.compile(r"^browser-([0-9]+)$")
 _FILLABLE_ROLES = frozenset({"textbox", "combobox"})
@@ -96,7 +96,11 @@ class BrowserCdpExecutor:
             if not url:
                 raise BrowserDomError("browser target URL unavailable for origin check")
             self._origin_guard.check(url, kind="browser-act")
-        if self._allowed_origins and canonical_origin(url) not in self._allowed_origins:
+        try:
+            origin = origin_of_url(url)
+        except ValueError as exc:
+            raise BrowserDomError(f"invalid browser page URL: {exc}") from exc
+        if self._allowed_origins and origin not in self._allowed_origins:
             raise BrowserDomError("browser origin outside executor allowlist")
 
     def execute(self, action: Action) -> str:
