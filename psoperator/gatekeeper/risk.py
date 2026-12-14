@@ -69,6 +69,7 @@ _T2_PATTERNS = [
     r"\bsubscribe\b",
     r"\bconfirm (your )?account\b",
     r"\bchange (my )?(email|password|username)\b",
+    r"\bsubmit\b",
 ]
 
 _T3_PATTERNS = [
@@ -92,6 +93,7 @@ _T3_PATTERNS = [
     r"\bsecurity code\b",
     r"\bsign in\b",
     r"\blog ?in\b",
+    r"\bportal_submit\b",
 ]
 
 _CREDENTIAL_TEXT = re.compile(r"(?i)\b(password|passwd|ssn|cvv|pin)\b")
@@ -134,6 +136,11 @@ def classify(
     if t3_hits:
         reasons.extend(f"T3 keyword {p!r}" for p in t3_hits)
         return RiskAssessment(RiskTier.T3_DESTRUCTIVE, tuple(reasons))
+
+    # T2: mutating browser form fills always require confirmation (D6 portal_form_fill)
+    if action.kind is ActionKind.TYPE and (action.target_element_id or "").startswith("browser-"):
+        reasons.append("browser form fill requires T2 approval")
+        return RiskAssessment(RiskTier.T2_SENSITIVE, tuple(reasons))
 
     # T2: sensitive keywords in context or typed text
     if t2_hits:

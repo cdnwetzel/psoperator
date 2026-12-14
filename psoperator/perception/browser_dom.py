@@ -27,16 +27,7 @@ ALLOWED_ROLES = frozenset(
     {"button", "link", "textbox", "combobox", "checkbox", "radio", "tab", "menuitem"}
 )
 
-_EXTRACT_SCRIPT = """
-(() => {
-  const sel = [
-    'button, a[href], input, textarea, select',
-    '[role="button"], [role="link"], [role="textbox"], [role="combobox"]',
-    '[role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"]'
-  ].join(', ');
-  const allowed = new Set([
-    'button','link','textbox','combobox','checkbox','radio','tab','menuitem'
-  ]);
+LOCATOR_JS = """
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
   const roleOf = el => {
     const explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\\s+/)[0];
@@ -61,6 +52,19 @@ _EXTRACT_SCRIPT = """
       || el.getAttribute('name')
     );
   };
+"""
+
+EXTRACT_DOM_SCRIPT = """
+(() => {
+  const sel = [
+    'button, a[href], input, textarea, select',
+    '[role="button"], [role="link"], [role="textbox"], [role="combobox"]',
+    '[role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"]'
+  ].join(', ');
+  const allowed = new Set([
+    'button','link','textbox','combobox','checkbox','radio','tab','menuitem'
+  ]);
+__LOCATOR__
   const elements = [];
   for (const el of document.querySelectorAll(sel)) {
     const r = el.getBoundingClientRect();
@@ -75,7 +79,7 @@ _EXTRACT_SCRIPT = """
   }
   return {url: location.href, elements};
 })()
-"""
+""".replace("__LOCATOR__", LOCATOR_JS)
 
 
 class BrowserTransport(Protocol):
@@ -87,7 +91,11 @@ class BrowserTransport(Protocol):
 
 
 class BrowserDomError(RuntimeError):
-    """DOM observation failed closed (malformed tree or ambiguous locators)."""
+    """DOM observation failed closed; ``unverified=True`` means a write may have landed."""
+
+    def __init__(self, message: str = "", *, unverified: bool = False) -> None:
+        super().__init__(message)
+        self.unverified = unverified
 
 
 class BrowserDomSnapshotBuilder:
@@ -113,7 +121,7 @@ class BrowserDomSnapshotBuilder:
                 if not cdp.target_url:
                     raise BrowserDomError("browser target URL unavailable for origin check")
                 self._origin_guard.check(cdp.target_url, kind="browser-target")
-            raw = cdp.evaluate(_EXTRACT_SCRIPT)
+            raw = cdp.evaluate(EXTRACT_DOM_SCRIPT)
         finally:
             cdp.close()
         if not isinstance(raw, dict) or not isinstance(raw.get("elements"), list):

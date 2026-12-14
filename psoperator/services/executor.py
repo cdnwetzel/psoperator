@@ -8,13 +8,16 @@ from collections.abc import Callable
 
 from psoperator.common.auth import signature_is_valid
 from psoperator.common.ipc import IPCServer
+from psoperator.gatekeeper.browser_executor import BrowserCdpExecutor
 from psoperator.gatekeeper.executor import DryRunExecutor, Executor, PynputExecutor
 from psoperator.gatekeeper.executor_ch9329 import CH9329Executor
 from psoperator.gatekeeper.webview_executor import WebView2UiaExecutor
 from psoperator.runtime.actions import Action, parse_action
 
 
-def build_executor(backend: str, *, port: str, baudrate: int | None) -> Executor:
+def build_executor(
+    backend: str, *, port: str, baudrate: int | None, browser_cdp_port: int | None = None
+) -> Executor:
     if backend == "dryrun":
         return DryRunExecutor()
     if backend == "pynput":
@@ -23,6 +26,10 @@ def build_executor(backend: str, *, port: str, baudrate: int | None) -> Executor
         return CH9329Executor(port=port, baudrate=baudrate)
     if backend == "webview-uia":
         return WebView2UiaExecutor()
+    if backend == "browser-cdp":
+        if browser_cdp_port is None:
+            raise ValueError("browser-cdp backend requires --browser-cdp-port")
+        return BrowserCdpExecutor(cdp_port=browser_cdp_port)
     raise ValueError(f"unknown executor backend {backend!r}")
 
 
