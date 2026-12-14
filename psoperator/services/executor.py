@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 from psoperator.common.auth import signature_is_valid
 from psoperator.common.ipc import IPCServer
+from psoperator.gatekeeper.browser_executor import BrowserCdpExecutor
 from psoperator.gatekeeper.executor import DryRunExecutor, Executor, PynputExecutor
 from psoperator.gatekeeper.executor_ch9329 import CH9329Executor
 from psoperator.gatekeeper.webview_executor import WebView2UiaExecutor
 from psoperator.runtime.actions import Action, parse_action
 
 
-def build_executor(backend: str, *, port: str, baudrate: int | None) -> Executor:
+def build_executor(
+    backend: str,
+    *,
+    port: str,
+    baudrate: int | None,
+    browser_cdp_port: int | None = None,
+    browser_allowed_origins: Iterable[str] = (),
+) -> Executor:
     if backend == "dryrun":
         return DryRunExecutor()
     if backend == "pynput":
@@ -23,6 +31,12 @@ def build_executor(backend: str, *, port: str, baudrate: int | None) -> Executor
         return CH9329Executor(port=port, baudrate=baudrate)
     if backend == "webview-uia":
         return WebView2UiaExecutor()
+    if backend == "browser-cdp":
+        if browser_cdp_port is None:
+            raise ValueError("browser-cdp backend requires --browser-cdp-port")
+        return BrowserCdpExecutor(
+            cdp_port=browser_cdp_port, allowed_origins=browser_allowed_origins
+        )
     raise ValueError(f"unknown executor backend {backend!r}")
 
 
@@ -62,8 +76,8 @@ class ExecutorService:
         try:
             action = parse_action(json.dumps(body["action"]), trusted_executor=True)
             # R-301: re-check window identity and focus immediately before real
-            # input; a refusal raises and never reaches the input device.
-            if self._executor.name != "dry-run":
+            # OS input; browser-cdp enforces origin + attested-label binding in-protocol.
+            if self._executor.name not in ("dry-run", "browser-cdp"):
                 if self._focus_guard is None:
                     if not self._allow_unverified_focus:
                         raise RuntimeError("real executor requires a focus guard")

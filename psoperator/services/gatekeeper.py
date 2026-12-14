@@ -43,11 +43,15 @@ class GatekeeperService:
         attestation_gate: AttestationGate,
         *,
         webview_observer: Callable[[str, int | None], PerceptionSnapshot] | None = None,
+        browser_observer: Callable[[int], PerceptionSnapshot] | None = None,
+        browser_port: int | None = None,
     ) -> None:
         self._gatekeeper = gatekeeper
         self._freshness = freshness
         self._gate = attestation_gate
         self._webview_observer = webview_observer
+        self._browser_observer = browser_observer
+        self._browser_port = browser_port
         # The delta baseline for frame_changed / frame_unchanged is the last
         # R-203-admitted snapshot this service saw, never a client claim.
         self._last_attested_hash: str | None = None
@@ -72,6 +76,11 @@ class GatekeeperService:
                 raise ValueError("invalid before_frame_hash")
             webview_class = request.get("webview_window_class", "")
             webview_hwnd = request.get("webview_hwnd")
+            browser_port = request.get("browser_cdp_port")
+            if browser_port is not None and (
+                type(browser_port) is not int or not 1 <= browser_port <= 65535
+            ):
+                raise ValueError("invalid browser_cdp_port")
             if webview_class or webview_hwnd is not None:
                 if not (
                     isinstance(webview_class, str)
@@ -116,6 +125,21 @@ class GatekeeperService:
             def post_observer() -> PerceptionSnapshot:
                 assert self._webview_observer is not None
                 return self._webview_observer(webview_class, action.window_handle)
+        elif (action.target_element_id or "").startswith("browser-"):
+            if (
+                browser_port is None
+                or self._browser_observer is None
+                or self._browser_port is None
+                or browser_port != self._browser_port
+            ):
+                return {
+                    "ok": False,
+                    "error": "browser target requires the pinned browser_cdp_port and observer",
+                }
+
+            def post_observer() -> PerceptionSnapshot:
+                assert self._browser_observer is not None
+                return self._browser_observer(browser_port)
 
         if before_hash is not None and before_hash != self._last_attested_hash:
             return {
@@ -170,8 +194,15 @@ def serve(
     attestation_gate: AttestationGate,
     *,
     webview_observer: Callable[[str, int | None], PerceptionSnapshot] | None = None,
+    browser_observer: Callable[[int], PerceptionSnapshot] | None = None,
+    browser_port: int | None = None,
 ) -> None:
     service = GatekeeperService(
-        gatekeeper, freshness, attestation_gate, webview_observer=webview_observer
+        gatekeeper,
+        freshness,
+        attestation_gate,
+        webview_observer=webview_observer,
+        browser_observer=browser_observer,
+        browser_port=browser_port,
     )
     IPCServer(host, port).serve_forever(service.handle)

@@ -53,7 +53,11 @@ def _parser() -> argparse.ArgumentParser:
     audit.add_argument("path", nargs="?", type=Path)
 
     executor = commands.add_parser("executor", help="run the authenticated executor service")
-    executor.add_argument("--backend", choices=("dryrun", "pynput", "ch9329", "webview-uia"))
+    executor.add_argument(
+        "--backend", choices=("dryrun", "pynput", "ch9329", "webview-uia", "browser-cdp")
+    )
+    executor.add_argument("--browser-cdp-port", type=int, default=None)
+    executor.add_argument("--browser-allowed-origin", action="append", default=[])
     executor.add_argument(
         "--focus-hwnd",
         type=int,
@@ -76,7 +80,8 @@ def _parser() -> argparse.ArgumentParser:
     keygen.add_argument("--key-id", required=True)
     keygen.add_argument("--path", type=Path)
 
-    commands.add_parser("gatekeeper", help="run the policy gatekeeper service")
+    gatekeeper = commands.add_parser("gatekeeper", help="run the policy gatekeeper service")
+    gatekeeper.add_argument("--browser-cdp-port", type=int, default=None)
 
     run = commands.add_parser(
         "run",
@@ -114,6 +119,7 @@ def _parser() -> argparse.ArgumentParser:
         "--webview-window-class", help="drive a WebView2 window class via WebView2Uia"
     )
     step.add_argument("--webview-hwnd", type=int, help="pin an explicit WebView2 HWND")
+    step.add_argument("--browser-cdp-port", type=int, help="drive a loopback browser CDP target")
     return parser
 
 
@@ -144,10 +150,19 @@ def _run_executor(
     backend: str | None,
     focus_hwnd: int | None = None,
     allow_unverified_focus: bool = False,
+    browser_cdp_port: int | None = None,
+    browser_allowed_origins: list[str] | None = None,
 ) -> int:
     selected = backend or config.executor_backend
     focus_guard = None
-    if selected != "dryrun":
+    if selected == "browser-cdp":
+        if focus_hwnd is not None:
+            print("--focus-hwnd does not apply to loopback CDP browser targets", file=sys.stderr)
+            return 2
+        if browser_cdp_port is None or not 1 <= browser_cdp_port <= 65535:
+            print("browser-cdp requires --browser-cdp-port in 1..65535", file=sys.stderr)
+            return 2
+    elif selected != "dryrun":
         if selected == "ch9329" and focus_hwnd is not None:
             print(
                 "--focus-hwnd checks local Win32 state and cannot verify an out-of-band "
@@ -177,6 +192,8 @@ def _run_executor(
         selected,
         port=config.ch9329_port,
         baudrate=config.ch9329_baudrate,
+        browser_cdp_port=browser_cdp_port,
+        browser_allowed_origins=browser_allowed_origins or (),
     )
     print(f"executor listening on {config.executor_host}:{config.executor_port} ({executor.name})")
     serve_executor(
@@ -190,7 +207,7 @@ def _run_executor(
     return 0
 
 
-def _run_gatekeeper(config: PSOperatorConfig) -> int:
+def _run_gatekeeper(config: PSOperatorConfig, browser_port: int | None = None) -> int:
     kill_switch_path = _kill_switch_path(config)
     if kill_switch_path is None:
         return 1
@@ -211,6 +228,11 @@ def _run_gatekeeper(config: PSOperatorConfig) -> int:
         envelope = post_observer_client.observe(
             webview_window_class=window_class, webview_hwnd=hwnd
         )
+        gate.admit(envelope)
+        return envelope.snapshot
+
+    def _after_browser_snap(port: int):
+        envelope = post_observer_client.observe(browser_cdp_port=port)
         gate.admit(envelope)
         return envelope.snapshot
 
@@ -253,6 +275,8 @@ def _run_gatekeeper(config: PSOperatorConfig) -> int:
         freshness,
         gate,
         webview_observer=_after_webview_snap,
+        browser_observer=_after_browser_snap,
+        browser_port=browser_port,
     )
     return 0
 
@@ -425,9 +449,15 @@ def _run_journey_step(
     *,
     webview_window_class: str | None = None,
     webview_hwnd: int | None = None,
+    browser_cdp_port: int | None = None,
 ) -> int:
-    """Single-step bridge for ``dx verify-gui --journey`` (surface=windows_uia)."""
+    """Single-step bridge for ``dx verify-gui --journey`` (windows_uia or loopback web_cdp)."""
     if webview_window_class is not None or webview_hwnd is not None:
+        if browser_cdp_port is not None:
+            print(
+                json.dumps({"error": "--browser-cdp-port is mutually exclusive with --webview-*"})
+            )
+            return 2
         from psoperator.runtime.webview_journey import run_webview_journey_step
 
         raw = sys.stdin.read() if raw_request == "-" else raw_request
@@ -463,9 +493,15 @@ def _run_journey_step(
         config.observer_port,
         timeout=config.observer_timeout_s,
     )
+
+    def _observe_once():
+        if browser_cdp_port is not None:
+            return observer.observe(browser_cdp_port=browser_cdp_port)
+        return observer.observe()
+
     if op == "observe":
         try:
-            attestation = observer.observe()
+            attestation = _observe_once()
         except ObserverUnavailable as exc:
             print(json.dumps({"error": str(exc)}))
             return EXIT_FAILED
@@ -517,15 +553,27 @@ def _run_journey_step(
             ):
                 raise ValueError("invalid postconditions")
             postconditions = [Postcondition.model_validate(c) for c in (raw_conds or [])]
-            attestation = observer.observe()
+            attestation = _observe_once()
             snap = attestation.snapshot
-            if expected_frame != snap.frame_id or expected_hash != snap.frame_hash:
+            stale = (
+                snap.frame_id <= expected_frame
+                if browser_cdp_port is not None
+                else (expected_frame != snap.frame_id or expected_hash != snap.frame_hash)
+            )
+            if stale:
                 print(json.dumps({"decision": "refused", "reason_code": "frame_changed"}))
                 return EXIT_FAILED
             if "kind" in action_spec and "action" not in action_spec:
                 action_spec["action"] = action_spec.pop("kind")
             action_spec["frame_id"] = snap.frame_id
             action = parse_action(json.dumps(action_spec), snap.frame_id)
+            if (
+                browser_cdp_port is not None
+                and action.target_element_id
+                and snap.find(action.target_element_id) is None
+            ):
+                print(json.dumps({"decision": "refused", "reason_code": "target_changed"}))
+                return EXIT_FAILED
         except (ObserverUnavailable, KeyError, TypeError, ValueError) as exc:
             print(json.dumps({"decision": "refused", "reason_code": f"invalid_step:{exc}"}))
             return EXIT_FAILED
@@ -534,6 +582,8 @@ def _run_journey_step(
             "attestation": attestation.model_dump(mode="json"),
             "context": payload.get("context") or {},
         }
+        if browser_cdp_port is not None:
+            wire["browser_cdp_port"] = browser_cdp_port
         if payload.get("postconditions") is not None:
             wire["postconditions"] = payload["postconditions"]
         try:
@@ -639,7 +689,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0 if result.ok else 1
     if args.command == "executor":
-        return _run_executor(config, args.backend, args.focus_hwnd, args.allow_unverified_focus)
+        return _run_executor(
+            config,
+            args.backend,
+            args.focus_hwnd,
+            args.allow_unverified_focus,
+            args.browser_cdp_port,
+            args.browser_allowed_origin,
+        )
     if args.command == "observer":
         return _run_observer(config, args.backend)
     if args.command == "observer-health":
@@ -647,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "attestation-keygen":
         return _run_attestation_keygen(config, args.path, args.key_id)
     if args.command == "gatekeeper":
-        return _run_gatekeeper(config)
+        return _run_gatekeeper(config, args.browser_cdp_port)
     if args.command == "run":
         if args.max_steps < 1:
             print("--max-steps must be >= 1", file=sys.stderr)
@@ -666,5 +723,6 @@ def main(argv: list[str] | None = None) -> int:
             args.request,
             webview_window_class=args.webview_window_class,
             webview_hwnd=args.webview_hwnd,
+            browser_cdp_port=args.browser_cdp_port,
         )
     raise AssertionError(f"unhandled command {args.command}")
