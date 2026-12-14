@@ -545,6 +545,7 @@ _FIELD_TYPES = {
     "seconds": (int, float),
     "button": (str,),
     "reason": (str,),
+    "expected_label": (str,),
 }
 _DEFAULTS = {name: None for name in _FIELD_TYPES} | {"button": "left"}
 

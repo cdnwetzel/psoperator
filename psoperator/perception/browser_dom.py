@@ -8,6 +8,7 @@ before any page-world script runs and again after extraction.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any, Protocol
 
@@ -27,40 +28,50 @@ ALLOWED_ROLES = frozenset(
     {"button", "link", "textbox", "combobox", "checkbox", "radio", "tab", "menuitem"}
 )
 
-_EXTRACT_SCRIPT = """
-(() => {
-  const sel = [
-    'button, a[href], input, textarea, select',
-    '[role="button"], [role="link"], [role="textbox"], [role="combobox"]',
+DOM_SELECTOR_JS = (
+    "button, a[href], input, textarea, select, "
+    '[role="button"], [role="link"], [role="textbox"], [role="combobox"], '
     '[role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"]'
-  ].join(', ');
-  const allowed = new Set([
-    'button','link','textbox','combobox','checkbox','radio','tab','menuitem'
-  ]);
+)
+
+LOCATOR_JS = """
+  const tagOf = el => (el.tagName || '').toUpperCase();
+  const typeOf = el => tagOf(el) === 'INPUT'
+    ? (el.getAttribute('type') || 'text').toLowerCase() : '';
   const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
   const roleOf = el => {
     const explicit = (el.getAttribute('role') || '').trim().toLowerCase().split(/\\s+/)[0];
     if (explicit) return explicit;
     const byTag = {BUTTON: 'button', A: 'link', SELECT: 'combobox', TEXTAREA: 'textbox'};
-    if (byTag[el.tagName]) return byTag[el.tagName];
-    if (el.tagName !== 'INPUT') return 'unknown';
-    const t = (el.getAttribute('type') || 'text').toLowerCase();
+    if (byTag[tagOf(el)]) return byTag[tagOf(el)];
+    if (tagOf(el) !== 'INPUT') return 'unknown';
+    const t = typeOf(el);
     if (['checkbox', 'radio'].includes(t)) return t;
     if (['submit', 'button'].includes(t)) return 'button';
     return t === 'hidden' ? 'hidden' : 'textbox';
   };
   const nameOf = (el, role) => {
-    const t = (el.getAttribute('type') || '').toLowerCase();
-    const isButtonInput = el.tagName === 'INPUT' && ['submit', 'button'].includes(t);
+    const tag = tagOf(el);
+    const isButtonInput = tag === 'INPUT' && ['submit', 'button'].includes(typeOf(el));
     const isDisplay = ['button', 'link', 'tab', 'menuitem'].includes(role)
-      && el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && el.tagName !== 'SELECT'
-      && !el.isContentEditable;
+      && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) && !el.isContentEditable;
     return norm(
       el.getAttribute('aria-label') || (isDisplay ? el.innerText : '')
       || (isButtonInput ? el.value : '') || el.getAttribute('placeholder')
       || el.getAttribute('name')
     );
   };
+  const labelOf = (el, role, name) => typeOf(el) === 'password'
+    ? `${role}(password): ${name}` : `${role}: ${name}`;
+"""
+
+EXTRACT_DOM_SCRIPT = """
+(() => {
+  const sel = __SELECTOR__;
+  const allowed = new Set([
+    'button','link','textbox','combobox','checkbox','radio','tab','menuitem'
+  ]);
+__LOCATOR__
   const elements = [];
   for (const el of document.querySelectorAll(sel)) {
     const r = el.getBoundingClientRect();
@@ -69,13 +80,13 @@ _EXTRACT_SCRIPT = """
     const hidden = el.getAttribute('aria-hidden') === 'true';
     if (r.width <= 0 || r.height <= 0 || el.disabled || hidden) continue;
     elements.push({
-      role, name: nameOf(el, role).slice(0, 96),
+      role, name: nameOf(el, role).slice(0, 96), input_type: typeOf(el),
       x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height)
     });
   }
   return {url: location.href, elements};
 })()
-"""
+""".replace("__SELECTOR__", json.dumps(DOM_SELECTOR_JS)).replace("__LOCATOR__", LOCATOR_JS)
 
 
 class BrowserTransport(Protocol):
@@ -87,7 +98,11 @@ class BrowserTransport(Protocol):
 
 
 class BrowserDomError(RuntimeError):
-    """DOM observation failed closed (malformed tree or ambiguous locators)."""
+    """DOM observation failed closed; ``unverified=True`` means a write may have landed."""
+
+    def __init__(self, message: str = "", *, unverified: bool = False) -> None:
+        super().__init__(message)
+        self.unverified = unverified
 
 
 class BrowserDomSnapshotBuilder:
@@ -113,7 +128,7 @@ class BrowserDomSnapshotBuilder:
                 if not cdp.target_url:
                     raise BrowserDomError("browser target URL unavailable for origin check")
                 self._origin_guard.check(cdp.target_url, kind="browser-target")
-            raw = cdp.evaluate(_EXTRACT_SCRIPT)
+            raw = cdp.evaluate(EXTRACT_DOM_SCRIPT)
         finally:
             cdp.close()
         if not isinstance(raw, dict) or not isinstance(raw.get("elements"), list):
@@ -146,11 +161,13 @@ class BrowserDomSnapshotBuilder:
             if key in seen:
                 raise BrowserDomError(f"duplicate browser locator for role {role!r}")
             seen.add(key)
+            is_password = item.get("input_type") == "password"
+            label = f"{role}(password): {name}" if is_password else f"{role}: {name}"
             elements.append(
                 UIElementRef(
                     element_id=f"browser-{len(elements)}",
                     frame_id=frame.frame_id,
-                    label=f"{role}: {name}",
+                    label=label,
                     bbox=rect,
                     control_type=role,
                     source="a11y",

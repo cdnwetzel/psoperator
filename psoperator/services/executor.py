@@ -60,7 +60,7 @@ class ExecutorService:
             self._seen_nonces.clear()
             self._seen_nonces.add(nonce)
         try:
-            action = parse_action(json.dumps(body["action"]))
+            action = parse_action(json.dumps(body["action"]), trusted_executor=True)
             # R-301: re-check window identity and focus immediately before real
             # input; a refusal raises and never reaches the input device.
             if self._executor.name != "dry-run":
