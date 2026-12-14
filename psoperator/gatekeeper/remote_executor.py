@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import socket
 import time
 import uuid
 
 from psoperator.common.auth import sign_payload
-from psoperator.common.ipc import request
+from psoperator.common.ipc import IPCError, recv_json, send_json
 from psoperator.runtime.actions import Action
 
 
@@ -31,12 +32,18 @@ class RemoteExecutor:
             "issued_at": time.time(),
             "nonce": uuid.uuid4().hex,
         }
-        response = request(
-            self._host,
-            self._port,
-            {"body": body, "signature": sign_payload(self._secret, body)},
-            timeout=self._timeout,
-        )
+        envelope = {"body": body, "signature": sign_payload(self._secret, body)}
+        try:
+            sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
+        except OSError as exc:
+            raise RuntimeError(f"executor unreachable before send: {exc}") from exc
+        with sock:
+            sock.settimeout(self._timeout)
+            try:
+                send_json(sock, envelope)
+                response = recv_json(sock)
+            except (IPCError, OSError) as exc:
+                raise ExecutionUnverifiedError(f"executor reply lost after send: {exc}") from exc
         if not response.get("ok"):
             message = str(response.get("error", "remote executor rejected request"))
             if response.get("unverified") is True:

@@ -19,6 +19,7 @@ from psoperator.perception.webview_uia import WebView2Uia, WebView2UiaError
 from psoperator.runtime.actions import Action, ActionKind
 
 ELEMENT_PREFIX = "webview-"
+DEFAULT_WEBVIEW_WINDOW_CLASS = "Tauri Window"
 
 
 def automation_id_of(target_element_id: str | None) -> str | None:
@@ -36,7 +37,7 @@ class WebView2UiaExecutor:
     def __init__(
         self,
         *,
-        window_class: str = next(iter(DEFAULT_ALLOWED_WINDOW_CLASSES)),
+        window_class: str = DEFAULT_WEBVIEW_WINDOW_CLASS,
         hwnd_resolver: Callable[[str, int | None], int] = resolve_webview_hwnd,
         adapter_factory: Callable[[int], WebView2Uia] = WebView2Uia,
     ) -> None:
@@ -49,14 +50,14 @@ class WebView2UiaExecutor:
     def execute(self, action: Action) -> str:
         aid = automation_id_of(action.target_element_id)
         if aid is None:
-            raise ValueError("webview-uia requires an attested webview-<automation_id> target")
+            raise ValueError("webview-uia requires a webview-<automation_id> target")
         if action.window_handle is None:
-            raise ValueError("webview-uia requires the attested window_handle")
+            raise ValueError("webview-uia requires a pinned window_handle")
         hwnd = self._hwnd_resolver(self._window_class, action.window_handle)
         adapter = self._adapter_factory(hwnd)
         if action.kind is ActionKind.TYPE and action.text is not None:
-            digest = adapter.fill(aid, action.text)
-            return f"webview-uia filled {aid} (text sha256={digest})"
+            adapter.fill(aid, action.text)
+            return f"webview-uia filled {aid} ({len(action.text)} chars)"
         if action.kind is ActionKind.CLICK:
             adapter.click(aid)
             return f"webview-uia clicked {aid}"

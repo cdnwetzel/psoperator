@@ -161,6 +161,12 @@ def _run_executor(
             from psoperator.perception.focus import FocusGuard, Win32FocusProbe
 
             focus_guard = FocusGuard(Win32FocusProbe(), default_hwnd=focus_hwnd)
+        elif selected == "webview-uia":
+            print(
+                "webview-uia executor requires --focus-hwnd (no unverified-focus mode)",
+                file=sys.stderr,
+            )
+            return 2
         elif not allow_unverified_focus:
             print(
                 "real input requires --focus-hwnd for R-301 focus verification "

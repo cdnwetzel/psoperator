@@ -20,7 +20,10 @@ from psoperator.gatekeeper.attestation_gate import AttestationGate, EnvelopeReje
 from psoperator.gatekeeper.gatekeeper import Gatekeeper
 from psoperator.gatekeeper.risk import ActionContext
 from psoperator.gatekeeper.webview_executor import automation_id_of
-from psoperator.perception.webview_snapshot import MAX_WINDOW_CLASS_CHARS
+from psoperator.perception.webview_snapshot import (
+    DEFAULT_ALLOWED_WINDOW_CLASSES,
+    MAX_WINDOW_CLASS_CHARS,
+)
 from psoperator.runtime.actions import parse_action
 from psoperator.runtime.freshness import FreshnessTracker
 from psoperator.runtime.postconditions import MAX_POSTCONDITIONS, Postcondition
@@ -72,10 +75,14 @@ class GatekeeperService:
             if webview_class or webview_hwnd is not None:
                 if not (
                     isinstance(webview_class, str)
-                    and 1 <= len(webview_class) <= MAX_WINDOW_CLASS_CHARS
-                    and (webview_hwnd is None or (type(webview_hwnd) is int and webview_hwnd > 0))
+                    and webview_class in DEFAULT_ALLOWED_WINDOW_CLASSES
+                    and len(webview_class) <= MAX_WINDOW_CLASS_CHARS
+                    and (
+                        webview_hwnd is None
+                        or (type(webview_hwnd) is int and 0 < webview_hwnd <= 2**63 - 1)
+                    )
                 ):
-                    raise ValueError("invalid webview target")
+                    raise ValueError("invalid or unallow-listed webview target")
         except Exception as exc:
             return {"ok": False, "error": f"invalid request: {type(exc).__name__}: {exc}"}
 
@@ -94,17 +101,21 @@ class GatekeeperService:
         snapshot = attestation.snapshot
         post_observer = None
         if automation_id_of(action.target_element_id) is not None:
-            if not webview_class or self._webview_observer is None:
+            if (
+                webview_hwnd is None
+                or action.window_handle is None
+                or self._webview_observer is None
+            ):
                 return {
                     "ok": False,
-                    "error": "WebView2 target requires a configured WebView2 observer",
+                    "error": "WebView2 target requires a pinned window_handle and observer",
                 }
-            if webview_hwnd is not None and action.window_handle != webview_hwnd:
+            if action.window_handle != webview_hwnd:
                 return {"ok": False, "error": "WebView2 hwnd does not match action window_handle"}
 
             def post_observer() -> PerceptionSnapshot:
                 assert self._webview_observer is not None
-                return self._webview_observer(webview_class, webview_hwnd)
+                return self._webview_observer(webview_class, action.window_handle)
 
         if before_hash is not None and before_hash != self._last_attested_hash:
             return {
@@ -128,11 +139,14 @@ class GatekeeperService:
             before_frame_hash=baseline_hash,
             post_observer=post_observer,
         )
+        action_dict = decision.action.to_dict()
+        if action_dict.get("text"):
+            action_dict["text"] = "<redacted>"
         return {
             "ok": True,
             "decision": {
                 "kind": decision.kind.value,
-                "action": decision.action.to_dict(),
+                "action": action_dict,
                 "risk_tier": int(decision.risk.tier) if decision.risk else None,
                 "risk_reasons": list(decision.risk.reasons) if decision.risk else [],
                 "approver": decision.approver,

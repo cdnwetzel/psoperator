@@ -525,9 +525,7 @@ class Gatekeeper:
         bound_input_only) and request_bound_key (which binds and re-checks)
         call it."""
         record = partial(self._record, binding=binding)
-        effective_post_observer = (
-            post_observer if post_observer is not None else self._post_observer
-        )
+        effective_post_observer = post_observer or self._post_observer
         # 1. global stop — fail closed, including terminal/no-op actions
         if killswitch.is_engaged(self._config.kill_switch_path):
             return record(
@@ -849,7 +847,7 @@ class Gatekeeper:
             snapshot,
             postconditions,
             outcome,
-            effective_post_observer,
+            obs=effective_post_observer,
         )
 
     def _verify_postconditions(
@@ -861,7 +859,8 @@ class Gatekeeper:
         snapshot: PerceptionSnapshot | None,
         postconditions: Sequence[Postcondition],
         outcome: str,
-        post_observer: Callable[[], PerceptionSnapshot],
+        *,
+        obs: Callable[[], PerceptionSnapshot],
     ) -> Decision:
         # R-302: missing/stale after-frames leave outcome unknown; unmet checks fail.
         def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
@@ -878,7 +877,7 @@ class Gatekeeper:
             )
 
         try:
-            after = post_observer()
+            after = obs()
             after_frame_id = after.frame_id
             after_hash = after.frame_hash
         except Exception as exc:
@@ -948,6 +947,8 @@ class Gatekeeper:
         text_free = binding is not None or placeholder is not None or self._bound_input_only
         if not text_free:
             entry = action.to_dict()
+            if entry.get("text") and (action.target_element_id or "").startswith("webview-"):
+                entry["text"] = "<redacted>"
             audited = reason
             frame_id = action.frame_id
             frame_hash = frame.sha256
