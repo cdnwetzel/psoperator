@@ -326,7 +326,11 @@ class CheckpointStore:
                     conn.execute("UPDATE runs SET status = 'resuming' WHERE id = ?", (run_id,))
                 elif run["status"] not in ("running", "resuming"):
                     raise CheckpointMismatch(f"run {run_id} is not active")
-            yield RunSession(self, run_id, ResumePlan(run_id, steps))
+            session = RunSession(self, run_id, ResumePlan(run_id, steps))
+            try:
+                yield session
+            finally:
+                session._closed = True
 
     def resume(self, run_id: str, journey_sha256: str) -> ResumePlan:
         """Validate resumability under the writer lock and return the plan."""
@@ -391,15 +395,24 @@ class RunSession:
     store: CheckpointStore
     run_id: str
     plan: ResumePlan
+    _closed: bool = False
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise CheckpointMismatch("run session is closed")
 
     def begin_step(self, step_index: int, name: str) -> None:
+        self._ensure_open()
         self.store.begin_step(self.run_id, step_index, name)
 
     def complete_step(self, step_index: int, **kw: object) -> None:
+        self._ensure_open()
         self.store.complete_step(self.run_id, step_index, **kw)  # type: ignore[arg-type]
 
     def finish_run(self, status: Literal["completed", "halted", "failed"]) -> None:
+        self._ensure_open()
         self.store.finish_run(self.run_id, status)
 
     def resolve_step(self, step_index: int, **kw: object) -> None:
+        self._ensure_open()
         self.store.resolve_step(self.run_id, step_index, _lock_held=True, **kw)  # type: ignore[arg-type]
