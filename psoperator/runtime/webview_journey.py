@@ -277,10 +277,8 @@ def run_webview_journey_step(
     decision = reply["decision"]
     out_kind = str(decision.get("kind") or "unknown")
     fields = {
-        "audit_seq": decision.get("audit_seq"),
-        "audit_hash": decision.get("audit_hash"),
-        "before_frame_hash": decision.get("before_frame_hash"),
-        "after_frame_hash": decision.get("after_frame_hash"),
+        k: decision.get(k)
+        for k in ("audit_seq", "audit_hash", "before_frame_hash", "after_frame_hash")
     }
     approved = out_kind in ("executed", "dry-run") and decision.get("approved") is True
     if out_kind == "postcondition-unverified" or (
