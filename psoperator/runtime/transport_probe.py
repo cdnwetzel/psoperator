@@ -93,6 +93,8 @@ def _origin_of_url(url: str) -> str:
 
 def canonical_origin(url: str) -> str:
     """Return ``scheme://host[:port]`` for a bare origin, refusing paths/queries/userinfo."""
+    if not isinstance(url, str):
+        raise ValueError("origin must be a string")
     parts = urlsplit(url)
     if parts.path not in ("", "/") or "?" in url or "#" in url:
         raise ValueError("origin must not contain a path, query, or fragment")
@@ -206,11 +208,17 @@ class OriginGuard:
                 self._on_invalidate(reason)
         raise ProbeInvalidated(self._invalidated, mutated=mutated)
 
+    def _check_fresh(self, mutated: bool) -> None:
+        now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            self._halt("invalid clock during run", mutated)
+        if now > self._expires_at:
+            self._halt("transport probe expired mid-run", mutated)
+
     def check(self, url: str, *, kind: str = "navigation", mutated: bool = False) -> str:
         if self._invalidated is not None:
             raise ProbeInvalidated(self._invalidated, mutated=mutated)
-        if self._clock() > self._expires_at:
-            self._halt("transport probe expired mid-run", mutated)
+        self._check_fresh(mutated)
         try:
             origin = _origin_of_url(url)
         except ValueError as exc:
@@ -226,6 +234,7 @@ class OriginGuard:
         """Invalidate the run on 401/403/429 or a bot-challenge body marker."""
         if self._invalidated is not None:
             raise ProbeInvalidated(self._invalidated, mutated=mutated)
+        self._check_fresh(mutated)
         challenge = bool(_CHALLENGE_RE.search(body_sample[:65_536]))
         if status_code in (401, 403, 429) or challenge:
             self._halt(

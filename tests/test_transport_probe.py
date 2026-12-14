@@ -167,6 +167,16 @@ def test_origin_guard_enforces_midrun_ttl_expiry():
     with pytest.raises(ProbeInvalidated) as halted:
         guard.check("https://portal.example/next", mutated=True)
     assert "expired" in str(halted.value) and halted.value.exit_code == 3
+    with pytest.raises(ProbeInvalidated):
+        guard.inspect_response(status_code=200, mutated=True)
+
+
+@pytest.mark.parametrize("bad_clock", [float("nan"), float("-inf"), True, "now"])
+def test_origin_guard_halts_on_nonfinite_or_bool_clock(bad_clock):
+    guard = OriginGuard(_probe(probed_at=NOW), clock=lambda: bad_clock)
+    with pytest.raises(ProbeInvalidated) as halted:
+        guard.check("https://portal.example/")
+    assert halted.value.exit_code == 2 and "clock" in str(halted.value)
 
 
 @pytest.mark.parametrize(
