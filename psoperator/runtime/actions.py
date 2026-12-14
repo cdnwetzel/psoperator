@@ -110,6 +110,7 @@ _ALLOWED_FIELDS = {
     "seconds",
     "button",
     "reason",
+    "expected_label",
 }
 
 
