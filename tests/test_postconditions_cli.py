@@ -152,8 +152,9 @@ def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(priv
 
     captured = {}
 
-    def _serve(host, port, gatekeeper, freshness, gate):
-        service = GatekeeperService(gatekeeper, freshness, gate)
+    def _serve(host, port, gatekeeper, freshness, gate, *, webview_observer=None):
+        captured["webview_observer"] = webview_observer
+        service = GatekeeperService(gatekeeper, freshness, gate, webview_observer=webview_observer)
         captured["ok"] = service.handle(
             {
                 "action": {"action": "click", "frame_id": 1, "target_element_id": "el-0"},

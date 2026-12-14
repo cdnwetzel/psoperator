@@ -208,6 +208,7 @@ _TEXT_FREE_POSTCONDITION_CODES = frozenset(
         "failed:stale-after-frame",
         "failed:observer-missing",
         "failed:postcondition-error",
+        "failed:executor-unverified",
     }
 )
 
@@ -446,6 +447,7 @@ class Gatekeeper:
         require_bound_input: bool = False,
         postconditions: Sequence[Postcondition] = (),
         before_frame_hash: str | None = None,
+        post_observer: Callable[[], PerceptionSnapshot] | None = None,
     ) -> Decision:
         # The action is read once into a private copy: the kind checked here
         # is the kind the pipeline checks and executes. Anything else is
@@ -500,6 +502,7 @@ class Gatekeeper:
             require_bound_input=require_bound_input,
             postconditions=postconditions,
             before_frame_hash=before_frame_hash,
+            post_observer=post_observer,
         )
 
     def _decide(
@@ -512,6 +515,7 @@ class Gatekeeper:
         require_bound_input: bool = False,
         postconditions: Sequence[Postcondition] = (),
         before_frame_hash: str | None = None,
+        post_observer: Callable[[], PerceptionSnapshot] | None = None,
         binding: dict | None = None,
         pre_execute: Callable[[], str | None] | None = None,
         pre_send: Callable[[], str | None] | None = None,
@@ -521,6 +525,7 @@ class Gatekeeper:
         bound_input_only) and request_bound_key (which binds and re-checks)
         call it."""
         record = partial(self._record, binding=binding)
+        effective_post_observer = post_observer or self._post_observer
         # 1. global stop — fail closed, including terminal/no-op actions
         if killswitch.is_engaged(self._config.kill_switch_path):
             return record(
@@ -551,7 +556,7 @@ class Gatekeeper:
                 reason="postconditions must be Postcondition instances",
                 frame=frame,
             )
-        if postconditions and self._executor.name != "dry-run" and self._post_observer is None:
+        if postconditions and self._executor.name != "dry-run" and effective_post_observer is None:
             return record(
                 DecisionKind.DENIED,
                 action,
@@ -779,14 +784,18 @@ class Gatekeeper:
                 incident = post_send()
         if failure is not None:
             detail = f"executor failed: {type(failure).__name__}: {failure}"
+            unverified_write = bool(getattr(failure, "unverified", False))
             return record(
-                DecisionKind.EXECUTION_FAILED,
+                DecisionKind.POSTCONDITION_UNVERIFIED
+                if unverified_write
+                else DecisionKind.EXECUTION_FAILED,
                 action,
                 risk,
                 approver,
                 f"{incident}; {detail}" if incident else detail,
                 frame,
                 audit_reason=incident,
+                postcondition_result="failed:executor-unverified" if unverified_write else "",
             )
         kind = DecisionKind.DRY_RUN if self._executor.name == "dry-run" else DecisionKind.EXECUTED
         if incident is not None:
@@ -817,7 +826,7 @@ class Gatekeeper:
                     "skipped:dry-run" if postconditions and kind is DecisionKind.DRY_RUN else ""
                 ),
             )
-        if self._post_observer is None:
+        if effective_post_observer is None:
             if postconditions:
                 return record(
                     DecisionKind.POSTCONDITION_UNVERIFIED,
@@ -831,7 +840,14 @@ class Gatekeeper:
                 )
             return record(kind, action, risk, approver, "ok", frame, outcome=outcome)
         return self._verify_postconditions(
-            action, risk, approver, frame, snapshot, postconditions, outcome
+            action,
+            risk,
+            approver,
+            frame,
+            snapshot,
+            postconditions,
+            outcome,
+            obs=effective_post_observer,
         )
 
     def _verify_postconditions(
@@ -843,6 +859,8 @@ class Gatekeeper:
         snapshot: PerceptionSnapshot | None,
         postconditions: Sequence[Postcondition],
         outcome: str,
+        *,
+        obs: Callable[[], PerceptionSnapshot],
     ) -> Decision:
         # R-302: missing/stale after-frames leave outcome unknown; unmet checks fail.
         def unverified(code: str, reason: str, after_hash: str | None = None) -> Decision:
@@ -858,9 +876,8 @@ class Gatekeeper:
                 postcondition_result=f"failed:{code}",
             )
 
-        assert self._post_observer is not None
         try:
-            after = self._post_observer()
+            after = obs()
             after_frame_id = after.frame_id
             after_hash = after.frame_hash
         except Exception as exc:
@@ -930,6 +947,8 @@ class Gatekeeper:
         text_free = binding is not None or placeholder is not None or self._bound_input_only
         if not text_free:
             entry = action.to_dict()
+            if entry.get("text") and (action.target_element_id or "").startswith("webview-"):
+                entry["text"] = "<redacted>"
             audited = reason
             frame_id = action.frame_id
             frame_hash = frame.sha256
