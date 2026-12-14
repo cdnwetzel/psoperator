@@ -126,6 +126,7 @@ def test_attach_refuses_redirect_status_and_non_loopback_cdp_port():
         srv.shutdown()
 
 
+@pytest.mark.skipif(not socket.has_ipv6, reason="IPv6 loopback unavailable")
 def test_attach_200_ok_and_ipv6_host_header():
     def _ws_server(srv):
         conn, _ = srv.accept()
@@ -136,7 +137,11 @@ def test_attach_200_ok_and_ipv6_host_header():
         conn.close()
         srv.close()
 
-    ws_port, _, _ = _serve_once(_ws_server)
+    srv6 = socket.socket(socket.AF_INET6)
+    srv6.bind(("::1", 0))
+    srv6.listen(1)
+    ws_port = srv6.getsockname()[1]
+    threading.Thread(target=_ws_server, args=(srv6,), daemon=True).start()
 
     class _Targets(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
