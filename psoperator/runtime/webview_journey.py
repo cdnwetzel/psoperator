@@ -1,66 +1,36 @@
-"""Single-step ``dx verify-gui --journey`` bridge for WebView2 windows (R-303):
-frame hash + UIA controls via :class:`WebView2Uia` (``fill_uia``/``click_uia``/``assert_env``).
+"""Single-step ``dx verify-gui --journey`` bridge for WebView2 windows (R-303).
+
+Observation goes through ``ObserverService`` (signed R-203 WebView2 snapshot)
+and every mutating ``fill_uia`` / ``click_uia`` goes through
+``GatekeeperService`` -> ``ExecutorService`` (``WebView2UiaExecutor``). This
+module never calls ``WebView2Uia.fill`` or ``WebView2Uia.click``; UIA is used
+here only for read-only control/postcondition readback and ``assert_env``
+preflight. A lost reply or unverified post-write state exits 3
+(``outcome_unknown``), never a clean refusal.
 """
 
 from __future__ import annotations
 
 import base64
-import ctypes
-import io
 import json
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
-from ctypes import wintypes
 from typing import Any
 
-from psoperator.perception.capture import MSSCapture
-from psoperator.perception.webview_uia import WebView2Uia, WebView2UiaError
+from psoperator.common.ipc import IPCError
+from psoperator.common.schema import LOWER_SHA256_PATTERN
+from psoperator.config import PSOperatorConfig, load_config
+from psoperator.gatekeeper.webview_executor import automation_id_of
+from psoperator.perception.webview_snapshot import resolve_webview_hwnd
+from psoperator.perception.webview_uia import WebView2Uia
+from psoperator.runtime.service_loop import _send_and_recv
+from psoperator.services.observer_client import ObserverClient, ObserverUnavailable
 
 EXIT_FAILED = 1
 EXIT_OUTCOME_UNKNOWN = 3
 MAX_POSTCONDITIONS = 16
-
-
-def _class_of(hwnd: int, user32: Any = None) -> str:
-    user32 = user32 if user32 is not None else ctypes.WinDLL("user32", use_last_error=True)
-    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-    buf = ctypes.create_unicode_buffer(256)
-    if not user32.GetClassNameW(hwnd, buf, 256):
-        raise WebView2UiaError("window class could not be read")
-    return buf.value
-
-
-def find_visible_window_by_class(class_name: str) -> int:
-    if not class_name:
-        raise WebView2UiaError("window class must be non-empty")
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    user32.IsWindowVisible.argtypes = [wintypes.HWND]
-    user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
-    user32.GetWindow.restype = wintypes.HWND
-    found: list[int] = []
-    cb_type = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
-        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
-    )
-
-    def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, 4):
-            return True
-        try:
-            cls = _class_of(hwnd, user32)
-        except WebView2UiaError:
-            return True  # transient/closing window: skip, never abort EnumWindows
-        if cls == class_name:
-            found.append(int(hwnd or 0))
-        return True
-
-    if not user32.EnumWindows(cb_type(_cb), 0):
-        raise WebView2UiaError("EnumWindows failed")
-    if len(found) != 1:
-        raise WebView2UiaError(
-            f"expected 1 visible unowned {class_name!r} window, found {len(found)}"
-        )
-    return found[0]
 
 
 def _reply(payload: dict[str, Any], code: int = 0) -> int:
@@ -174,12 +144,18 @@ def run_webview_journey_step(
     *,
     window_class: str = "Tauri Window",
     hwnd: int | None = None,
-    adapter_factory: Callable[[int], WebView2Uia] = WebView2Uia,
-    capture_factory: Callable[[], Any] = lambda: MSSCapture(monitor=1),
-    class_reader: Callable[[int], str] = _class_of,
+    config: PSOperatorConfig | None = None,
+    observer_client: Any | None = None,
+    uia_factory: Callable[[int], WebView2Uia] = WebView2Uia,
+    hwnd_resolver: Callable[[str, int | None], int] = resolve_webview_hwnd,
+    transport: Callable[[str, int, dict[str, Any], float], dict[str, Any]] = _send_and_recv,
     env: Mapping[str, str] | None = None,
 ) -> int:
     env = os.environ if env is None else env
+    cfg = config or load_config()
+    observer = observer_client or ObserverClient(
+        cfg.observer_host, cfg.observer_port, timeout=cfg.observer_timeout_s
+    )
     try:
         payload = json.loads(raw_request)
     except ValueError as exc:
@@ -187,36 +163,25 @@ def run_webview_journey_step(
     if not isinstance(payload, dict):
         return _reply({"error": "request must be a JSON object"}, EXIT_FAILED)
 
-    try:
-        if not window_class:
-            raise WebView2UiaError("window class must be non-empty")
-        if hwnd is not None and class_reader(hwnd) != window_class:
-            raise WebView2UiaError(f"hwnd class does not match {window_class!r}")
-        target_hwnd = hwnd if hwnd is not None else find_visible_window_by_class(window_class)
-        adapter = adapter_factory(target_hwnd)
-    except Exception as exc:
-        return _reply({"error": f"webview_bind_failed: {exc}"}, EXIT_FAILED)
-
     op = payload.get("op")
     if op == "observe":
         try:
-            controls = [vars(c) for c in adapter.controls()]
-            frame = capture_factory().grab()
-            buf = io.BytesIO()
-            frame.image.save(buf, format="PNG")
-            return _reply(
-                {
-                    "state": {
-                        "frame_id": frame.frame_id,
-                        "window_handle": target_hwnd,
-                        "controls": controls,
-                    },
-                    "frame_png_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
-                    "observer": {"frame_hash": frame.sha256},
-                }
-            )
+            target_hwnd = hwnd_resolver(window_class, hwnd)
+            att = observer.observe(webview_window_class=window_class, webview_hwnd=target_hwnd)
+            snap = att.snapshot
+            controls = [vars(c) for c in uia_factory(target_hwnd).controls(include_values=True)]
+            png = getattr(snap, "png_bytes", None)
+            state = {"frame_id": snap.frame_id, "window_handle": target_hwnd, "controls": controls}
+            obs_info = {"key_id": att.body.key_id, "frame_hash": snap.frame_hash}
+            b64 = base64.b64encode(png).decode("ascii") if png else None
+            return _reply({"state": state, "frame_png_b64": b64, "observer": obs_info})
         except Exception as exc:
-            return _reply({"error": f"webview_observe_failed: {exc}"}, EXIT_FAILED)
+            msg = (
+                str(exc)
+                if isinstance(exc, ObserverUnavailable)
+                else f"webview_observe_failed: {exc}"
+            )
+            return _reply({"error": msg}, EXIT_FAILED)
 
     if op != "act":
         return _reply(*_failed_decision("unsupported_op"))
@@ -240,36 +205,99 @@ def run_webview_journey_step(
                 return _reply(*_unknown_reply("postcondition-unverified"))
         return _reply({"decision": "approved", "reason_code": "env_verified"})
 
+    if kind not in ("fill_uia", "click_uia"):
+        return _reply(*_failed_decision(f"unsupported_webview_action:{kind}"))
     control = action.get("control")
     aid = control.get("automation_id") if isinstance(control, dict) else None
-    if not isinstance(aid, str) or not aid:
+    if not isinstance(aid, str) or automation_id_of(f"webview-{aid}") != aid:
         return _reply(*_failed_decision("missing_automation_id"))
     expected_hwnd = payload.get("expected_window_handle")
-    if expected_hwnd is not None and (
-        type(expected_hwnd) is not int or expected_hwnd != target_hwnd
-    ):
-        return _reply(*_failed_decision("window_changed"))
-    if hwnd is None and expected_hwnd is None:
+    if type(expected_hwnd) is not int or expected_hwnd <= 0:
         return _reply(*_failed_decision("missing_window_handle"))
+    if hwnd is not None and hwnd != expected_hwnd:
+        return _reply(*_failed_decision("window_changed"))
+    expected_frame = payload.get("expected_frame_id")
+    expected_hash = payload.get("expected_frame_hash")
+    if (
+        type(expected_frame) is not int
+        or expected_frame < 1
+        or not isinstance(expected_hash, str)
+        or not re.fullmatch(LOWER_SHA256_PATTERN, expected_hash)
+    ):
+        return _reply(*_failed_decision("missing_frame_evidence"))
+    text = action.get("text")
+    if kind == "fill_uia" and not isinstance(text, str):
+        return _reply(*_failed_decision("invalid_fill_text"))
 
     try:
-        if kind == "fill_uia":
-            text = action.get("text")
-            if not isinstance(text, str):
-                return _reply(*_failed_decision("invalid_fill_text"))
-            adapter.fill(aid, text)
-            unverified = _check_postconditions(adapter, conds)
-            if unverified is not None:
-                return _reply(*unverified)
-            return _reply({"decision": "approved", "reason_code": "webview_uia_fill"})
-        if kind == "click_uia":
-            adapter.click(aid)
-            unverified = _check_postconditions(adapter, conds)
-            if unverified is not None:
-                return _reply(*unverified)
-            return _reply({"decision": "approved", "reason_code": "webview_uia_invoke"})
-        return _reply(*_failed_decision(f"unsupported_webview_action:{kind}"))
+        target_hwnd = hwnd_resolver(window_class, expected_hwnd)
+        attestation = observer.observe(webview_window_class=window_class, webview_hwnd=target_hwnd)
+    except ObserverUnavailable as exc:
+        return _reply(*_failed_decision("observer_unavailable", str(exc)))
     except Exception as exc:
-        if bool(getattr(exc, "unverified", False)):
-            return _reply(*_unknown_reply("webview_uia_unverified", str(exc)))
-        return _reply(*_failed_decision("webview_uia_refused", str(exc)))
+        return _reply(*_failed_decision("webview_bind_failed", str(exc)))
+    snap = attestation.snapshot
+    # ObserverService increments frame_id on every capture: require a strictly
+    # newer signed frame and confirm the target element still exists in it.
+    if snap.frame_id <= expected_frame:
+        return _reply(*_failed_decision("frame_changed"))
+    if snap.find(f"webview-{aid}") is None:
+        return _reply(*_failed_decision("target_changed"))
+
+    os_action: dict[str, Any] = {
+        "action": "type" if kind == "fill_uia" else "click",
+        "frame_id": snap.frame_id,
+        "target_element_id": f"webview-{aid}",
+        "window_handle": target_hwnd,
+    }
+    if kind == "fill_uia":
+        os_action["text"] = text
+    wire = {
+        "action": os_action,
+        "attestation": attestation.model_dump(mode="json"),
+        "context": payload.get("context") or {},
+        "webview_window_class": window_class,
+        "webview_hwnd": target_hwnd,
+    }
+    try:
+        reply = transport(cfg.gatekeeper_host, cfg.gatekeeper_port, wire, cfg.observer_timeout_s)
+    except (OSError, IPCError) as exc:
+        return _reply(*_unknown_reply(f"reply_lost:{exc}"))
+    if reply.get("ok") is not True or not isinstance(reply.get("decision"), dict):
+        err = str(reply.get("error") or reply.get("reason") or "envelope_rejected")
+        pre_exec = (
+            "invalid request:",
+            "unauthenticated observer envelope:",
+            "WebView2 ",
+            "before_frame_hash ",
+        )
+        if err.startswith(pre_exec):
+            return _reply(*_failed_decision(err))
+        return _reply(*_unknown_reply(f"gatekeeper_error:{err}"))
+    decision = reply["decision"]
+    out_kind = str(decision.get("kind") or "unknown")
+    fields = {
+        k: decision.get(k)
+        for k in ("audit_seq", "audit_hash", "before_frame_hash", "after_frame_hash")
+    }
+    approved = out_kind in ("executed", "dry-run") and decision.get("approved") is True
+    if out_kind == "postcondition-unverified" or (
+        out_kind == "dry-run" and conds and decision.get("postcondition_result") != "passed"
+    ):
+        out = {
+            "decision": "outcome_unknown",
+            "reason_code": "postcondition-unverified",
+            "detail": decision.get("reason") or "dry-run cannot verify postconditions",
+            **fields,
+        }
+        return _reply(out, EXIT_OUTCOME_UNKNOWN)
+    if not approved:
+        return _reply({"decision": "refused", "reason_code": out_kind, **fields}, EXIT_FAILED)
+    if out_kind == "executed":
+        try:
+            unverified = _check_postconditions(uia_factory(target_hwnd), conds)
+        except Exception as exc:
+            unverified = _unknown_reply("postcondition-unverified", str(exc))
+        if unverified is not None:
+            return _reply({**unverified[0], **fields}, EXIT_OUTCOME_UNKNOWN)
+    return _reply({"decision": "approved", "reason_code": out_kind, **fields}, 0)
