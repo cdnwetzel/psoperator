@@ -37,10 +37,13 @@ _ACT_SCRIPT = """
     const role = roleOf(el);
     const hidden = el.getAttribute('aria-hidden') === 'true';
     if (r.width <= 0 || r.height <= 0 || el.disabled || hidden) continue;
-    const same = role === req.target.role && nameOf(el, role).slice(0, 96) === req.target.name;
+    const name = nameOf(el, role).slice(0, 96);
+    const same = role === req.target.role && name === req.target.name
+      && labelOf(el, role, name) === req.expected_label;
     if (same) matches.push(el);
   }
-  if (matches.length !== 1) return {ok: false, reason: 'target-changed'};
+  if (matches.length !== 1 || location.origin !== req.origin)
+    return {ok: false, reason: 'target-changed'};
   const el = matches[0];
   if (req.kind === 'click') {
     el.click();
@@ -131,6 +134,9 @@ class BrowserCdpExecutor:
                     "target": {"role": target["role"], "name": target["name"]},
                     "text": action.text if kind == "fill" else "",
                     "kind": kind,
+                    "expected_label": _label_of(target),
+                    "origin": raw.get("url", "").split("/", 3)[:3]
+                    and "/".join(raw.get("url", "").split("/", 3)[:3]),
                 }
             )
             script = _ACT_SCRIPT.replace("__SELECTOR__", json.dumps(DOM_SELECTOR_JS)).replace(
@@ -143,7 +149,7 @@ class BrowserCdpExecutor:
                     f"browser {kind} outcome unverified", unverified=True
                 ) from exc
             if isinstance(result, dict) and result.get("reason") == "target-changed":
-                raise BrowserDomError("browser click target changed before dispatch")
+                raise BrowserDomError(f"browser {kind} target changed before dispatch")
             if not isinstance(result, dict) or result.get("ok") is not True:
                 raise BrowserDomError(f"browser {kind} outcome unverified", unverified=True)
             if kind == "click":

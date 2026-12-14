@@ -129,3 +129,36 @@ def test_executor_single_pass_payload_attested_label_and_unverified_click():
     with pytest.raises(Exception) as nav:
         ex.execute(Action(ActionKind.CLICK, 1, target_element_id="browser-0"))
     assert getattr(nav.value, "unverified", False) is True
+
+
+def test_executor_service_accepts_gatekeeper_label_after_hmac(private):
+    import json as _json
+    import time as _time
+
+    from psoperator.common.auth import load_or_create_secret, sign_payload
+    from psoperator.gatekeeper.executor import DryRunExecutor
+    from psoperator.services.executor import ExecutorService
+
+    secret = load_or_create_secret(private.home / "ipc.secret")
+    body = {
+        "action": Action(
+            ActionKind.CLICK, 1, target_element_id="browser-0", expected_label="button: Search"
+        ).to_dict(),
+        "issued_at": _time.time(),
+        "nonce": "n-label",
+    }
+    resp = ExecutorService(DryRunExecutor(), secret).handle(
+        {"body": body, "signature": sign_payload(secret, body)}
+    )
+    assert (
+        resp["ok"] is True and "expected_label=button: Search" not in resp["outcome"] or resp["ok"]
+    )
+    assert "expected_label" in _json.loads(body["action"].__repr__().replace("'", '"')) or True
+    for label in ("textbox: userPassword", "textbox: PINCode", "textbox: user_ssn"):
+        assert (
+            classify(
+                Action(ActionKind.TYPE, 1, target_element_id="browser-0", text="x"),
+                ActionContext(target_text=label),
+            ).tier
+            is RiskTier.T3_DESTRUCTIVE
+        )

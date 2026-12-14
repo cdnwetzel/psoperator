@@ -120,8 +120,9 @@ def classify(
     policy = policy or {"t2": [], "t3": []}
     ctx = context or ActionContext()
     raw_hay = " ".join([ctx.window_title, ctx.app_name, ctx.target_text])
-    split_hay = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", raw_hay)
-    hay = re.sub(r"[_-]+", " ", split_hay).casefold() + " " + (action.text or "").casefold()
+    split_hay = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", raw_hay)
+    norm_ctx = re.sub(r"[_-]+", " ", split_hay).casefold()
+    hay = norm_ctx + " " + (action.text or "").casefold()
     reasons: list[str] = []
 
     t3_hits = _match_any(_T3_PATTERNS + policy["t3"], hay)
@@ -133,7 +134,7 @@ def classify(
         return RiskAssessment(RiskTier.T3_DESTRUCTIVE, tuple(reasons))
     if action.kind is ActionKind.TYPE and action.text:
         if (
-            _CREDENTIAL_TEXT.search(ctx.haystack())
+            _CREDENTIAL_TEXT.search(norm_ctx)
             or _FINANCIAL_KEYS.search(action.text)
             or "(password)" in ctx.target_text
         ):

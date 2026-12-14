@@ -113,8 +113,8 @@ _ALLOWED_FIELDS = {
 }
 
 
-def _from_mapping(m: dict) -> Action:
-    if "expected_label" in m:
+def _from_mapping(m: dict, *, trusted_executor: bool = False) -> Action:
+    if "expected_label" in m and not trusted_executor:
         raise ActionParseError("expected_label is assigned by the gatekeeper, never by a client")
     unexpected = set(m) - _ALLOWED_FIELDS
     if unexpected:
@@ -140,6 +140,7 @@ def _from_mapping(m: dict) -> Action:
         "seconds": m.get("seconds"),
         "button": m.get("button", "left"),
         "reason": m.get("reason"),
+        "expected_label": m.get("expected_label") if trusted_executor else None,
         "keys": tuple(str(k).lower() for k in keys),
     }
     return Action(kind=kind, frame_id=frame_id, **kwargs)
@@ -150,8 +151,10 @@ def _validate(a: Action) -> None:
         raise ActionParseError("frame_id must be an integer")
     if a.target_element_id is not None and not (1 <= len(a.target_element_id) <= 128):
         raise ActionParseError("target_element_id must contain 1..128 characters")
-    if a.expected_label is not None and len(a.expected_label) > 512:
-        raise ActionParseError("expected_label exceeds 512 characters")
+    if a.expected_label is not None and (
+        type(a.expected_label) is not str or len(a.expected_label) > 512
+    ):
+        raise ActionParseError("expected_label must be a string of at most 512 characters")
     if a.window_handle is not None and (type(a.window_handle) is not int or a.window_handle <= 0):
         raise ActionParseError("window_handle must be a positive integer")
     if len(a.keys) > 4:
@@ -206,12 +209,13 @@ def _from_call(name: str, argstr: str) -> Action:
     raise ActionParseError(f"cannot map call {name}({argstr}) to an action")
 
 
-def parse_action(text: str, current_frame_id: int | None = None) -> Action:
+def parse_action(
+    text: str, current_frame_id: int | None = None, *, trusted_executor: bool = False
+) -> Action:
     """Parse model output into an Action.
 
-    ``current_frame_id`` is used only to repair call-syntax output, which
-    cannot carry a frame id. JSON output must echo the id itself; a missing
-    or non-integer frame_id is a parse error (fail closed).
+    ``trusted_executor`` is set only by ExecutorService after HMAC verification
+    so the gatekeeper-bound ``expected_label`` survives the executor hop.
     """
     decoder = json.JSONDecoder()
     for start, char in enumerate(text):
@@ -220,7 +224,7 @@ def parse_action(text: str, current_frame_id: int | None = None) -> Action:
         try:
             value, _ = decoder.raw_decode(text[start:])
             if isinstance(value, dict):
-                return _from_mapping(value)
+                return _from_mapping(value, trusted_executor=trusted_executor)
         except (json.JSONDecodeError, ActionParseError):
             continue
     m = _CALL_RE.search(text)
