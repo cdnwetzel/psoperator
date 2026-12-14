@@ -152,7 +152,17 @@ def test_run_gatekeeper_single_audit_writer_and_authenticated_post_observer(priv
 
     captured = {}
 
-    def _serve(host, port, gatekeeper, freshness, gate, *, webview_observer=None):
+    def _serve(
+        host,
+        port,
+        gatekeeper,
+        freshness,
+        gate,
+        *,
+        webview_observer=None,
+        browser_observer=None,
+        browser_port=None,
+    ):
         captured["webview_observer"] = webview_observer
         service = GatekeeperService(gatekeeper, freshness, gate, webview_observer=webview_observer)
         captured["ok"] = service.handle(
