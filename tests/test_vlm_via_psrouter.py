@@ -167,6 +167,8 @@ def test_numeric_and_dns_public_hosts_refused(monkeypatch):
 
     assert _is_local_or_lan_host("134744072") is False
     assert _is_local_or_lan_host("0x08080808") is False
+    assert _is_local_or_lan_host("::ffff:8.8.8.8") is False
+    assert _is_local_or_lan_host("::ffff:127.0.0.1") is True
     monkeypatch.setattr(
         socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))]
     )
@@ -200,10 +202,18 @@ def test_vlm_check_cli_end_to_end(tmp_path: Path, vlm_server: str, capsys, monke
     bad = json.loads(capsys.readouterr().out)
     assert bad["verdict"] == "PROBLEM" and bad["findings"] == ["clipped label"]
 
-    _VLMStub.reply = "I cannot tell"
-    assert main(["vlm-check", "--image", str(png), "--json"]) == 3
-    unparseable = json.loads(capsys.readouterr().out)
-    assert unparseable["verdict"] == "ABSTAIN" and unparseable["ok"] is None
+    for unparseable_reply in (
+        "I cannot tell",
+        "VERDICT: OK or PROBLEM",
+        "VERDICT: OK\nVERDICT: unsure",
+    ):
+        _VLMStub.reply = unparseable_reply
+        assert main(["vlm-check", "--image", str(png), "--json"]) == 3
+        unparseable = json.loads(capsys.readouterr().out)
+        assert unparseable["verdict"] == "ABSTAIN" and unparseable["ok"] is None
+
+    _VLMStub.reply = "VERDICT:OK"
+    assert main(["vlm-check", "--image", str(png), "--json"]) == 0
 
 
 def test_vlm_check_cli_abstains_on_dead_endpoint_and_rejects_bad_image(tmp_path: Path, capsys):

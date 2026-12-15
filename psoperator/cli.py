@@ -160,20 +160,9 @@ def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_jso
     start = time.monotonic()
     reply = judge._ask(judge.PROMPT.format(goal=goal), image_b64)
     elapsed_ms = round((time.monotonic() - start) * 1000)
-    verdict_line = next(
-        (
-            ln.strip().lower()
-            for ln in (reply or "").splitlines()
-            if ln.strip().lower().startswith("verdict:")
-        ),
-        "",
-    )
-    recognized = verdict_line in (
-        "verdict: ok",
-        "verdict: problem",
-        "verdict: fail",
-    ) or verdict_line.startswith(("verdict: ok ", "verdict: problem", "verdict: fail"))
-    if reply is None or not recognized:
+    from psoperator.harness.adapters import parse_verdict_token
+
+    if reply is None or parse_verdict_token(reply) is None:
         result = {
             "ok": None,
             "abstained": True,

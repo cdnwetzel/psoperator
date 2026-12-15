@@ -46,9 +46,33 @@ _PXX_EXIT_USAGE = 64
 
 
 def _is_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
     return (ip.is_loopback or ip.is_private or ip.is_link_local) and not (
         ip.is_multicast or ip.is_unspecified
     )
+
+
+def parse_verdict_token(reply: str | None) -> str | None:
+    """Shared exact-token VERDICT reader -> 'OK' | 'PROBLEM' | None (abstain).
+
+    A prompt echo ('VERDICT: OK or PROBLEM'), an unknown token, or conflicting
+    verdict lines abstain rather than guessing.
+    """
+    seen: set[str] = set()
+    for line in (reply or "").splitlines():
+        s = line.strip()
+        if not s.lower().startswith("verdict:"):
+            continue
+        raw = s.split(":", 1)[1].strip().strip("*_` .\t").lower()
+        if raw == "ok":
+            seen.add("OK")
+        elif raw in ("problem", "fail"):
+            seen.add("PROBLEM")
+        else:
+            return None
+    return next(iter(seen)) if len(seen) == 1 else None
 
 
 def _is_local_or_lan_host(host: str) -> bool:
@@ -520,20 +544,18 @@ class OllamaVisionJudge:
         read is not a judge that found a problem -- conflating the two turns a
         model quirk into a fabricated defect.
         """
-        verdict: str | None = None
         findings: list[str] = []
         for line in (reply or "").splitlines():
             s = line.strip()
             low = s.lower()
-            if low.startswith("verdict:"):
-                verdict = s.split(":", 1)[1].strip().lower()
-            elif low.startswith("findings:"):
+            if low.startswith("findings:"):
                 body = s.split(":", 1)[1].strip()
                 if body and body.lower() not in {"none", "n/a", "-"}:
                     findings = [f.strip() for f in body.split(",") if f.strip()]
-        if verdict is None:
+        token = parse_verdict_token(reply)
+        if token is None:
             return JudgeResult(acceptable=True)  # abstain: no readable verdict
-        if verdict.startswith("problem") or verdict.startswith("fail"):
+        if token == "PROBLEM":
             return JudgeResult(
                 acceptable=False, findings=tuple(findings) or ("unspecified visual defect",)
             )
