@@ -584,6 +584,7 @@ def test_vision_abstains_when_the_reply_has_no_usable_message(monkeypatch, reply
     monkeypatch.setattr(
         urllib.request.OpenerDirector, "open", lambda self, req, timeout: _Resp(reply)
     )
+    monkeypatch.setattr("psoperator.harness.adapters._is_local_or_lan_host", lambda host: True)
     j = OllamaVisionJudge(VisionPolicy(model="m", endpoint="http://x"))
     assert j._ask("p", "Zm9v") is None
 
@@ -644,6 +645,7 @@ def test_vision_reads_the_verdict_from_reasoning_content_when_content_is_not_tex
     monkeypatch.setattr(
         urllib.request.OpenerDirector, "open", lambda self, req, timeout: _Resp(reply)
     )
+    monkeypatch.setattr("psoperator.harness.adapters._is_local_or_lan_host", lambda host: True)
     j = OllamaVisionJudge(VisionPolicy(model="m", endpoint="http://x"))
     text = j._ask("p", "Zm9v")
     assert text == "VERDICT: PROBLEM\nFINDINGS: window is blank"

@@ -45,17 +45,42 @@ _DIFF_LINES = re.compile(r"diff_lines=(\d+)")
 _PXX_EXIT_USAGE = 64
 
 
-def _is_local_or_lan_host(host: str) -> bool:
-    """Loopback, RFC-1918/ULA/link-local IP, or single-label LAN hostname only."""
-    if not host:
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return "." not in host and host.lower() != "localhost.localdomain"
+def _is_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     return (ip.is_loopback or ip.is_private or ip.is_link_local) and not (
         ip.is_multicast or ip.is_unspecified
     )
+
+
+def _is_local_or_lan_host(host: str) -> bool:
+    """Loopback/RFC-1918/ULA/link-local only, verified after DNS resolution.
+
+    Resolving also defeats decimal/hex/octal IPv4 literals (e.g. 134744072 or
+    0x08080808 -> 8.8.8.8) and search-domain expansion of dotless names.
+    """
+    if not host or host.endswith("."):
+        return False
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return _is_private_ip(literal)
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            resolved = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if not _is_private_ip(resolved):
+            return False
+    return True
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -376,12 +401,16 @@ class OllamaVisionJudge:
     @classmethod
     def from_config(cls, cfg: Any) -> "OllamaVisionJudge":
         """Build the judge from PSOperatorConfig (VLM seam -> psrouter)."""
+        endpoint = cfg.vlm_endpoint or cfg.model_endpoint
+        api_key = getattr(cfg, "vlm_api_key", "not-needed")
+        if api_key == "not-needed" and endpoint == cfg.model_endpoint:
+            api_key = cfg.model_api_key
         return cls(
             VisionPolicy(
                 model=cfg.vlm_model or cfg.model_name,
-                endpoint=cfg.vlm_endpoint or cfg.model_endpoint,
+                endpoint=endpoint,
                 timeout_s=cfg.vlm_timeout_s,
-                api_key=cfg.model_api_key,
+                api_key=api_key,
             )
         )
 
@@ -451,7 +480,8 @@ class OllamaVisionJudge:
                 }
             ],
         }
-        url = self._policy.endpoint.rstrip("/") + "/v1/chat/completions"
+        base = self._policy.endpoint.rstrip("/")
+        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
         # Building the request (an empty or malformed endpoint) and reading the
         # reply (a null or non-object message) fail like a dead endpoint: abstain.
         try:

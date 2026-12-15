@@ -6,7 +6,6 @@ import base64
 import http.server
 import io
 import json
-import os
 import threading
 from pathlib import Path
 
@@ -22,7 +21,7 @@ from psoperator.config import (
 )
 from psoperator.harness.adapters import OllamaVisionJudge, VisionPolicy
 
-_BARE_OLLAMA = "http://192.0.2.97:11434/v1"
+_BARE_OLLAMA = "http://203.0.113.97:11434/v1"
 
 
 def _work_toml(tmp_path: Path, extra: str) -> Path:
@@ -86,10 +85,16 @@ def test_from_config_explicit_and_fallback():
 class _VLMStub(http.server.BaseHTTPRequestHandler):
     bodies: list = []
     auths: list = []
+    paths: list = []
     reply: str = "VERDICT: OK\nFINDINGS: none"
     redirect: bool = False
 
     def do_POST(self):
+        type(self).paths.append(self.path)
+        if self.path != "/v1/chat/completions":
+            self.send_response(404)
+            self.end_headers()
+            return
         if type(self).redirect:
             self.send_response(302)
             self.send_header("Location", "http://example.com/steal")
@@ -113,6 +118,7 @@ class _VLMStub(http.server.BaseHTTPRequestHandler):
 def vlm_server(monkeypatch):
     _VLMStub.bodies = []
     _VLMStub.auths = []
+    _VLMStub.paths = []
     _VLMStub.reply = "VERDICT: OK\nFINDINGS: none"
     _VLMStub.redirect = False
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _VLMStub)
@@ -131,12 +137,14 @@ def _png_b64() -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
-def test_ask_ignores_ambient_proxy_and_sends_bearer(vlm_server: str):
+@pytest.mark.parametrize("suffix", ["", "/v1", "/v1/"])
+def test_ask_ignores_ambient_proxy_and_sends_bearer(vlm_server: str, suffix: str):
     judge = OllamaVisionJudge(
-        VisionPolicy(model="gemma3:4b", endpoint=vlm_server, api_key="sekrit")
+        VisionPolicy(model="gemma3:4b", endpoint=vlm_server + suffix, api_key="sekrit")
     )
     out = judge._ask("check", _png_b64())
     assert out == "VERDICT: OK\nFINDINGS: none"
+    assert _VLMStub.paths == ["/v1/chat/completions"]
     assert _VLMStub.auths == ["Bearer sekrit"]
     assert _VLMStub.bodies[0]["model"] == "gemma3:4b"
     assert _VLMStub.bodies[0]["messages"][0]["content"][1]["image_url"]["url"].startswith(
@@ -152,25 +160,50 @@ def test_ask_refuses_public_endpoint_and_redirect(vlm_server: str):
     assert local._ask("check", _png_b64()) is None
 
 
-def test_vlm_check_cli_end_to_end(tmp_path: Path, vlm_server: str, capsys):
-    png = tmp_path / "screen.png"
-    Image.new("RGB", (64, 32), "white").save(png)
-    cfg_env = {"PSOPERATOR_VLM_ENDPOINT": vlm_server, "PSOPERATOR_VLM_MODEL": "gemma3:4b"}
+def test_numeric_and_dns_public_hosts_refused(monkeypatch):
+    import socket
 
-    for k, v in cfg_env.items():
-        os.environ[k] = v
-    try:
-        assert main(["vlm-check", "--image", str(png), "--goal", "test form", "--json"]) == 0
-        ok = json.loads(capsys.readouterr().out)
-        assert ok["verdict"] == "OK" and ok["model"] == "gemma3:4b" and not ok["abstained"]
+    from psoperator.harness.adapters import _is_local_or_lan_host
 
-        _VLMStub.reply = "VERDICT: PROBLEM\nFINDINGS: clipped label"
-        assert main(["vlm-check", "--image", str(png), "--json"]) == 1
-        bad = json.loads(capsys.readouterr().out)
-        assert bad["verdict"] == "PROBLEM" and bad["findings"] == ["clipped label"]
-    finally:
-        for k in cfg_env:
-            os.environ.pop(k, None)
+    assert _is_local_or_lan_host("134744072") is False
+    assert _is_local_or_lan_host("0x08080808") is False
+    monkeypatch.setattr(
+        socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", ("93.184.216.34", 0))]
+    )
+    assert _is_local_or_lan_host("some-lan-alias") is False
+
+
+def test_vlm_api_key_scoped_to_matching_endpoint():
+    cfg = PSOperatorConfig(
+        model_endpoint="http://127.0.0.1:8000/v1",
+        model_api_key="planner-key",
+        vlm_endpoint=WORK_PSROUTER_URL,
+        vlm_model="gemma3:4b",
+    )
+    assert OllamaVisionJudge.from_config(cfg)._policy.api_key == "not-needed"
+    same = PSOperatorConfig(model_endpoint="http://127.0.0.1:8000/v1", model_api_key="planner-key")
+    assert OllamaVisionJudge.from_config(same)._policy.api_key == "planner-key"
+
+
+def test_vlm_check_cli_end_to_end(tmp_path: Path, vlm_server: str, capsys, monkeypatch):
+    monkeypatch.setenv("PSOPERATOR_VLM_ENDPOINT", f"{vlm_server}/v1")
+    monkeypatch.setenv("PSOPERATOR_VLM_MODEL", "gemma3:4b")
+    png = tmp_path / "screen.jpg"
+    Image.new("RGB", (64, 32), "white").save(png, format="JPEG")
+
+    assert main(["vlm-check", "--image", str(png), "--goal", "test form", "--json"]) == 0
+    ok = json.loads(capsys.readouterr().out)
+    assert ok["verdict"] == "OK" and ok["model"] == "gemma3:4b" and not ok["abstained"]
+
+    _VLMStub.reply = "VERDICT: PROBLEM\nFINDINGS: clipped label"
+    assert main(["vlm-check", "--image", str(png), "--json"]) == 1
+    bad = json.loads(capsys.readouterr().out)
+    assert bad["verdict"] == "PROBLEM" and bad["findings"] == ["clipped label"]
+
+    _VLMStub.reply = "I cannot tell"
+    assert main(["vlm-check", "--image", str(png), "--json"]) == 3
+    unparseable = json.loads(capsys.readouterr().out)
+    assert unparseable["verdict"] == "ABSTAIN" and unparseable["ok"] is None
 
 
 def test_vlm_check_cli_abstains_on_dead_endpoint_and_rejects_bad_image(tmp_path: Path, capsys):
@@ -179,8 +212,9 @@ def test_vlm_check_cli_abstains_on_dead_endpoint_and_rejects_bad_image(tmp_path:
     cfg = PSOperatorConfig(vlm_endpoint="http://127.0.0.1:1", vlm_model="gemma3:4b")
     from psoperator.cli import _run_vlm_check
 
-    assert _run_vlm_check(cfg, png, "goal", True) == 0
-    assert json.loads(capsys.readouterr().out)["abstained"] is True
+    assert _run_vlm_check(cfg, png, "goal", True) == 3
+    dead = json.loads(capsys.readouterr().out)
+    assert dead["abstained"] is True and dead["ok"] is None
 
     broken = tmp_path / "broken.png"
     broken.write_bytes(b"not a png")

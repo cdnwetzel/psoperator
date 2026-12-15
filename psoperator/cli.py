@@ -134,6 +134,7 @@ def _parser() -> argparse.ArgumentParser:
 def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_json: bool) -> int:
     """Checkpoint-only advisory VLM check; never gates merges or drives input."""
     import base64
+    import io
     import time
 
     from PIL import Image, UnidentifiedImageError
@@ -142,9 +143,16 @@ def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_jso
 
     try:
         with Image.open(image_path) as img:
-            img.verify()
-        image_b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
-    except (OSError, UnidentifiedImageError) as exc:
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="PNG")
+        image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+    ) as exc:
         print(f"invalid image {image_path}: {exc}", file=sys.stderr)
         return 2
 
@@ -152,17 +160,31 @@ def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_jso
     start = time.monotonic()
     reply = judge._ask(judge.PROMPT.format(goal=goal), image_b64)
     elapsed_ms = round((time.monotonic() - start) * 1000)
-    if reply is None:
+    verdict_line = next(
+        (
+            ln.strip().lower()
+            for ln in (reply or "").splitlines()
+            if ln.strip().lower().startswith("verdict:")
+        ),
+        "",
+    )
+    recognized = verdict_line in (
+        "verdict: ok",
+        "verdict: problem",
+        "verdict: fail",
+    ) or verdict_line.startswith(("verdict: ok ", "verdict: problem", "verdict: fail"))
+    if reply is None or not recognized:
         result = {
-            "ok": True,
+            "ok": None,
             "abstained": True,
             "verdict": "ABSTAIN",
             "findings": [],
+            "reason": "endpoint unreachable/refused" if reply is None else "unparseable verdict",
             "endpoint": judge._policy.endpoint,
             "model": judge._policy.model,
             "latency_ms": elapsed_ms,
         }
-        code = 0
+        code = 3
     else:
         parsed = judge._parse(reply)
         result = {
@@ -178,11 +200,13 @@ def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_jso
     if as_json:
         print(json.dumps(result, sort_keys=True))
     else:
-        findings = ", ".join(result["findings"]) or "none"
+        findings = ", ".join(result["findings"]) or result.get("reason") or "none"
         print(
             f"VLM {result['verdict']} ({result['model']} via {result['endpoint']}, "
             f"{elapsed_ms} ms): {findings}"
         )
+    if code == 3 and not as_json:
+        print(f"vlm-check abstained: {result['reason']}", file=sys.stderr)
     return code
 
 

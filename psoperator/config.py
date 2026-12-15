@@ -90,6 +90,11 @@ class PSOperatorConfig(BaseSettings):
     vlm_model: str | None = Field(
         default=None, description="Model id sent to the vision judge endpoint."
     )
+    vlm_api_key: str = Field(
+        default="not-needed",
+        description="Bearer token for vlm_endpoint (defaults to model_api_key only "
+        "when vlm_endpoint is unset or equals model_endpoint).",
+    )
     vlm_timeout_s: float = Field(
         default=120.0,
         gt=0,
