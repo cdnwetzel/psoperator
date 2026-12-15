@@ -12,11 +12,16 @@ data-egress surface (see WORKFLOW.md), so a ``LanePolicy`` maps a logical
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 import subprocess
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
+from typing import Any
 
 from psoperator.harness.model import (
     CoderResult,
@@ -38,6 +43,26 @@ _NOT_RESTORED = re.compile(r"\[net (?:not|partly) restored:")
 _DIFF_LINES = re.compile(r"diff_lines=(\d+)")
 # pxx's usage-error exit: `pxx review` with no diff to review exits 64.
 _PXX_EXIT_USAGE = 64
+
+
+def _is_local_or_lan_host(host: str) -> bool:
+    """Loopback, RFC-1918/ULA/link-local IP, or single-label LAN hostname only."""
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return "." not in host and host.lower() != "localhost.localdomain"
+    return (ip.is_loopback or ip.is_private or ip.is_link_local) and not (
+        ip.is_multicast or ip.is_unspecified
+    )
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 # Serialises vision captures, which briefly override the process-wide DISPLAY.
 _DISPLAY_LOCK = threading.Lock()
 
@@ -311,6 +336,7 @@ class VisionPolicy:
     #: Display to capture. Left explicit rather than inherited from the ambient
     #: environment so a headless service cannot silently grab the wrong screen.
     display: str | None = None
+    api_key: str = "not-needed"
 
 
 class OllamaVisionJudge:
@@ -346,6 +372,18 @@ class OllamaVisionJudge:
 
     def __init__(self, policy: VisionPolicy) -> None:
         self._policy = policy
+
+    @classmethod
+    def from_config(cls, cfg: Any) -> "OllamaVisionJudge":
+        """Build the judge from PSOperatorConfig (VLM seam -> psrouter)."""
+        return cls(
+            VisionPolicy(
+                model=cfg.vlm_model or cfg.model_name,
+                endpoint=cfg.vlm_endpoint or cfg.model_endpoint,
+                timeout_s=cfg.vlm_timeout_s,
+                api_key=cfg.model_api_key,
+            )
+        )
 
     def assess(self, task: Task) -> JudgeResult:  # pragma: no cover - I/O
         shot = self._capture()
@@ -417,12 +455,23 @@ class OllamaVisionJudge:
         # Building the request (an empty or malformed endpoint) and reading the
         # reply (a null or non-object message) fail like a dead endpoint: abstain.
         try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=self._policy.timeout_s) as resp:
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname or ""
+            if (
+                parsed.scheme not in ("http", "https")
+                or parsed.username
+                or parsed.password
+                or not _is_local_or_lan_host(host)
+            ):
+                return None
+            headers = {"Content-Type": "application/json"}
+            if self._policy.api_key and self._policy.api_key != "not-needed":
+                headers["Authorization"] = f"Bearer {self._policy.api_key}"
+            req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+            # ProxyHandler({}) + _NoRedirect keep base64 screenshots off ambient
+            # HTTP_PROXY hosts and redirect targets.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(req, timeout=self._policy.timeout_s) as resp:
                 msg = json.loads(resp.read())["choices"][0]["message"]
             # Reasoning models can put the text in reasoning_content, leaving
             # content None, empty, or not text at all.
