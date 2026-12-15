@@ -82,6 +82,26 @@ class PSOperatorConfig(BaseSettings):
     grounder_model: str | None = Field(
         default=None, description="Model id sent to the grounder endpoint."
     )
+    vlm_endpoint: str | None = Field(
+        default=None,
+        description="OpenAI-compatible base URL of the advisory vision judge "
+        "(e.g. gemma3:4b via psrouter). None = fall back to model_endpoint.",
+    )
+    vlm_model: str | None = Field(
+        default=None, description="Model id sent to the vision judge endpoint."
+    )
+    vlm_api_key: str = Field(
+        default="not-needed",
+        description="Bearer token for vlm_endpoint (defaults to model_api_key only "
+        "when vlm_endpoint is unset or equals model_endpoint).",
+    )
+    vlm_timeout_s: float = Field(
+        default=120.0,
+        gt=0,
+        le=600,
+        allow_inf_nan=False,
+        description="Per-request timeout for the advisory vision judge (1..600s, finite).",
+    )
 
     # --- perception --------------------------------------------------------
     capture_backend: str = Field(
@@ -263,6 +283,7 @@ def _fleet_urls(cfg: PSOperatorConfig) -> dict[str, str]:
         for name, url in {
             "model_endpoint": cfg.model_endpoint,
             "grounder_url": cfg.grounder_url,
+            "vlm_endpoint": cfg.vlm_endpoint,
             "embeddings_url": cfg.embeddings_url,
             "qdrant_url": cfg.qdrant_url,
             "reranker_url": cfg.reranker_url,
@@ -331,6 +352,11 @@ def _validate_fleet_addressing(cfg: PSOperatorConfig, fleet: str, source: str) -
                 f"Work preset ({source}) model_endpoint must route via the psrouter "
                 f"at {WORK_PSROUTER_URL}; bare-proc and unrouted LAN endpoints are "
                 f"out-of-policy. Got {ep!r}."
+            )
+        if cfg.vlm_endpoint is not None and cfg.vlm_endpoint != WORK_PSROUTER_URL:
+            raise ConfigError(
+                f"Work preset ({source}) vlm_endpoint must route via the psrouter "
+                f"at {WORK_PSROUTER_URL} (never a bare Ollama URL); got {cfg.vlm_endpoint!r}."
             )
         _reject_cross_fleet(urls, HOME_NET, "work", "home", source)
     else:

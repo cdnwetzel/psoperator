@@ -12,11 +12,16 @@ data-egress surface (see WORKFLOW.md), so a ``LanePolicy`` maps a logical
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import shlex
 import subprocess
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
+from typing import Any
 
 from psoperator.harness.model import (
     CoderResult,
@@ -38,6 +43,75 @@ _NOT_RESTORED = re.compile(r"\[net (?:not|partly) restored:")
 _DIFF_LINES = re.compile(r"diff_lines=(\d+)")
 # pxx's usage-error exit: `pxx review` with no diff to review exits 64.
 _PXX_EXIT_USAGE = 64
+
+
+def _is_private_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (ip.is_loopback or ip.is_private or ip.is_link_local) and not (
+        ip.is_multicast or ip.is_unspecified
+    )
+
+
+def parse_verdict_token(reply: str | None) -> str | None:
+    """Shared exact-token VERDICT reader -> 'OK' | 'PROBLEM' | None (abstain).
+
+    A prompt echo ('VERDICT: OK or PROBLEM'), an unknown token, or conflicting
+    verdict lines abstain rather than guessing.
+    """
+    seen: set[str] = set()
+    for line in (reply or "").splitlines():
+        s = line.strip()
+        if not s.lower().startswith("verdict:"):
+            continue
+        raw = s.split(":", 1)[1].strip().strip("*_` .\t").lower()
+        if raw == "ok":
+            seen.add("OK")
+        elif raw in ("problem", "fail"):
+            seen.add("PROBLEM")
+        else:
+            return None
+    return next(iter(seen)) if len(seen) == 1 else None
+
+
+def _is_local_or_lan_host(host: str) -> bool:
+    """Loopback/RFC-1918/ULA/link-local only, verified after DNS resolution.
+
+    Resolving also defeats decimal/hex/octal IPv4 literals (e.g. 134744072 or
+    0x08080808 -> 8.8.8.8) and search-domain expansion of dotless names.
+    """
+    if not host or host.endswith("."):
+        return False
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        return _is_private_ip(literal)
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            resolved = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if not _is_private_ip(resolved):
+            return False
+    return True
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 # Serialises vision captures, which briefly override the process-wide DISPLAY.
 _DISPLAY_LOCK = threading.Lock()
 
@@ -311,6 +385,7 @@ class VisionPolicy:
     #: Display to capture. Left explicit rather than inherited from the ambient
     #: environment so a headless service cannot silently grab the wrong screen.
     display: str | None = None
+    api_key: str = "not-needed"
 
 
 class OllamaVisionJudge:
@@ -346,6 +421,22 @@ class OllamaVisionJudge:
 
     def __init__(self, policy: VisionPolicy) -> None:
         self._policy = policy
+
+    @classmethod
+    def from_config(cls, cfg: Any) -> "OllamaVisionJudge":
+        """Build the judge from PSOperatorConfig (VLM seam -> psrouter)."""
+        endpoint = cfg.vlm_endpoint or cfg.model_endpoint
+        api_key = getattr(cfg, "vlm_api_key", "not-needed")
+        if api_key == "not-needed" and endpoint == cfg.model_endpoint:
+            api_key = cfg.model_api_key
+        return cls(
+            VisionPolicy(
+                model=cfg.vlm_model or cfg.model_name,
+                endpoint=endpoint,
+                timeout_s=cfg.vlm_timeout_s,
+                api_key=api_key,
+            )
+        )
 
     def assess(self, task: Task) -> JudgeResult:  # pragma: no cover - I/O
         shot = self._capture()
@@ -413,16 +504,28 @@ class OllamaVisionJudge:
                 }
             ],
         }
-        url = self._policy.endpoint.rstrip("/") + "/v1/chat/completions"
+        base = self._policy.endpoint.rstrip("/")
+        url = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
         # Building the request (an empty or malformed endpoint) and reading the
         # reply (a null or non-object message) fail like a dead endpoint: abstain.
         try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=self._policy.timeout_s) as resp:
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname or ""
+            if (
+                parsed.scheme not in ("http", "https")
+                or parsed.username
+                or parsed.password
+                or not _is_local_or_lan_host(host)
+            ):
+                return None
+            headers = {"Content-Type": "application/json"}
+            if self._policy.api_key and self._policy.api_key != "not-needed":
+                headers["Authorization"] = f"Bearer {self._policy.api_key}"
+            req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+            # ProxyHandler({}) + _NoRedirect keep base64 screenshots off ambient
+            # HTTP_PROXY hosts and redirect targets.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+            with opener.open(req, timeout=self._policy.timeout_s) as resp:
                 msg = json.loads(resp.read())["choices"][0]["message"]
             # Reasoning models can put the text in reasoning_content, leaving
             # content None, empty, or not text at all.
@@ -441,20 +544,18 @@ class OllamaVisionJudge:
         read is not a judge that found a problem -- conflating the two turns a
         model quirk into a fabricated defect.
         """
-        verdict: str | None = None
         findings: list[str] = []
         for line in (reply or "").splitlines():
             s = line.strip()
             low = s.lower()
-            if low.startswith("verdict:"):
-                verdict = s.split(":", 1)[1].strip().lower()
-            elif low.startswith("findings:"):
+            if low.startswith("findings:"):
                 body = s.split(":", 1)[1].strip()
                 if body and body.lower() not in {"none", "n/a", "-"}:
                     findings = [f.strip() for f in body.split(",") if f.strip()]
-        if verdict is None:
+        token = parse_verdict_token(reply)
+        if token is None:
             return JudgeResult(acceptable=True)  # abstain: no readable verdict
-        if verdict.startswith("problem") or verdict.startswith("fail"):
+        if token == "PROBLEM":
             return JudgeResult(
                 acceptable=False, findings=tuple(findings) or ("unspecified visual defect",)
             )

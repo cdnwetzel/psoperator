@@ -28,6 +28,11 @@ model_api_key = "not-needed"        # router ignores this
 grounder_url = "http://203.0.113.10:8888/v1"
 # grounder_model: set to the grounder model id as exposed by psrouter when routed.
 
+# --- advisory vision judge (checkpoint-only, never drives actuation) -------------
+# Routed via psrouter to gemma3:4b on opti3090 (RTX A1000) when set.
+# vlm_endpoint = "http://203.0.113.10:8888/v1"
+# vlm_model = "gemma3:4b"
+
 # --- perception ------------------------------------------------------------------
 # Topology A default: capture on the machine being controlled (mss), dry-run
 # executor behind the gatekeeper. Switch to uvc/ch9329 for crash-cart mode.

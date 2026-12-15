@@ -120,7 +120,83 @@ def _parser() -> argparse.ArgumentParser:
     )
     step.add_argument("--webview-hwnd", type=int, help="pin an explicit WebView2 HWND")
     step.add_argument("--browser-cdp-port", type=int, help="drive a loopback browser CDP target")
+
+    vlm = commands.add_parser(
+        "vlm-check",
+        help="run the checkpoint-only advisory vision judge on a screenshot (via psrouter)",
+    )
+    vlm.add_argument("--image", type=Path, required=True, help="PNG/JPEG screenshot to assess")
+    vlm.add_argument("--goal", default="the application screen shown", help="task goal")
+    vlm.add_argument("--json", action="store_true", help="emit a JSON verdict receipt")
     return parser
+
+
+def _run_vlm_check(config: PSOperatorConfig, image_path: Path, goal: str, as_json: bool) -> int:
+    """Checkpoint-only advisory VLM check; never gates merges or drives input."""
+    import base64
+    import io
+    import time
+
+    from PIL import Image, UnidentifiedImageError
+
+    from psoperator.harness.adapters import OllamaVisionJudge
+
+    try:
+        with Image.open(image_path) as img:
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, format="PNG")
+        image_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        Image.DecompressionBombError,
+        UnidentifiedImageError,
+    ) as exc:
+        print(f"invalid image {image_path}: {exc}", file=sys.stderr)
+        return 2
+
+    judge = OllamaVisionJudge.from_config(config)
+    start = time.monotonic()
+    reply = judge._ask(judge.PROMPT.format(goal=goal), image_b64)
+    elapsed_ms = round((time.monotonic() - start) * 1000)
+    from psoperator.harness.adapters import parse_verdict_token
+
+    if reply is None or parse_verdict_token(reply) is None:
+        result = {
+            "ok": None,
+            "abstained": True,
+            "verdict": "ABSTAIN",
+            "findings": [],
+            "reason": "endpoint unreachable/refused" if reply is None else "unparseable verdict",
+            "endpoint": judge._policy.endpoint,
+            "model": judge._policy.model,
+            "latency_ms": elapsed_ms,
+        }
+        code = 3
+    else:
+        parsed = judge._parse(reply)
+        result = {
+            "ok": parsed.acceptable,
+            "abstained": False,
+            "verdict": "OK" if parsed.acceptable else "PROBLEM",
+            "findings": list(parsed.findings),
+            "endpoint": judge._policy.endpoint,
+            "model": judge._policy.model,
+            "latency_ms": elapsed_ms,
+        }
+        code = 0 if parsed.acceptable else 1
+    if as_json:
+        print(json.dumps(result, sort_keys=True))
+    else:
+        findings = ", ".join(result["findings"]) or result.get("reason") or "none"
+        print(
+            f"VLM {result['verdict']} ({result['model']} via {result['endpoint']}, "
+            f"{elapsed_ms} ms): {findings}"
+        )
+    if code == 3 and not as_json:
+        print(f"vlm-check abstained: {result['reason']}", file=sys.stderr)
+    return code
 
 
 def _kill_switch_path(config: PSOperatorConfig) -> Path | None:
@@ -720,6 +796,8 @@ def main(argv: list[str] | None = None) -> int:
         return _run_agent_task(
             config, args.goal, args.max_steps, args.llm, args.json, postconditions
         )
+    if args.command == "vlm-check":
+        return _run_vlm_check(config, args.image, args.goal, args.json)
     if args.command == "journey-step":
         return _run_journey_step(
             config,
