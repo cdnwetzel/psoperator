@@ -22,7 +22,7 @@ from psoperator.config import (
 )
 from psoperator.harness.adapters import OllamaVisionJudge, VisionPolicy
 
-_BARE_OLLAMA = "http://192.168.111.97:11434/v1"
+_BARE_OLLAMA = "http://192.0.2.97:11434/v1"
 
 
 def _work_toml(tmp_path: Path, extra: str) -> Path:
